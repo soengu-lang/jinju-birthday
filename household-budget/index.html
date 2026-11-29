@@ -217,6 +217,26 @@ section.pane{padding-bottom:34px}
   line-height:1.6}
 .note b{color:var(--gold)}
 .note.ok{background:#e8f5ee;color:#1d6b42}
+/* 📅 현금 흐름 달력 — 칸 색이 그날까지 통장 상태입니다 */
+.cal{display:grid;grid-template-columns:repeat(7,1fr);gap:3px}
+.cal .hd{text-align:center;font-size:10px;font-weight:800;color:var(--muted);padding:2px 0}
+.cal button{position:relative;aspect-ratio:1/1.08;border:1px solid var(--line);border-radius:8px;
+  background:var(--card);padding:2px 0 0;display:flex;flex-direction:column;align-items:center;
+  justify-content:flex-start;gap:1px;overflow:hidden}
+.cal button.pad{border:none;background:none}
+.cal .dn{font-size:10.5px;font-weight:800;color:var(--navy);line-height:1.1}
+.cal button.past .dn{opacity:.4}
+.cal button.today{border-color:var(--navy);border-width:2px}
+.cal .mk{font-size:8.5px;line-height:1}
+.cal .bar{position:absolute;left:3px;right:3px;bottom:3px;height:3px;border-radius:2px;background:var(--spend)}
+.cal button.ok{background:#eef7f1}
+.cal button.tight{background:#fdf3e2}
+.cal button.short{background:#fdecec}
+.cal .sun{color:#c0392b}
+.cal-legend{display:flex;gap:9px;flex-wrap:wrap;font-size:10.5px;color:var(--muted);
+  font-weight:700;margin-top:8px;align-items:center}
+.cal-legend i{width:11px;height:11px;border-radius:3px;display:inline-block;vertical-align:-1px;
+  margin-right:3px;border:1px solid var(--line)}
 .note.ok b{color:#15803d}
 .keypad{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:8px}
 .keypad button{background:#fff;border:1px solid var(--line);border-radius:11px;padding:12px 0;font-size:16px;
@@ -959,6 +979,25 @@ function payWindowFlow(){
   return { ...w, rows, inTot, outTot, left: bal, low, days,
            need: low && low.bal < 0 ? -low.bal : 0 };
 }
+/* 📅 한 달 달력 — 날짜마다 그날까지의 잔고와 그날 나간 돈.
+   통장 잔고를 넣어 두셨으면 거기서 시작해 '언제 바닥인지' 가 색으로 보입니다. */
+function calCells(m){
+  const days = cashDays(m), start = +(state.cash?.amount) || 0;
+  const last = new Date(state.year, m, 0).getDate();
+  const byDay = {}; days.forEach(g=>{ if(g.day) byDay[g.day] = g; });
+  const maxOut = Math.max(1, ...days.filter(g=>g.day).map(g=>g.out));
+  const out = [];
+  for(let d = 1; d <= last; d++){
+    const g = byDay[d];
+    out.push({ d, g, bal: start, outW: g && g.out ? Math.max(0.12, g.out / maxOut) : 0 });
+  }
+  /* 움직임 없는 날은 앞날의 잔고를 그대로 이어받습니다 */
+  let run = start;
+  out.forEach(c=>{ if(c.g) run = start + c.g.bal; c.bal = run; });
+  return { cells:out, start, last };
+}
+const calTone = (bal, start) => bal < 0 ? 'short'
+  : (start > 0 && bal < start * 0.2) || (start === 0 && bal < 0) ? 'tight' : 'ok';
 /* 달을 통틀어 통장이 가장 많이 마이너스로 내려가는 지점 — 미리 깔아 둬야 할 돈 */
 function cashLow(days){
   const dated = days.filter(g=>g.day);
@@ -2238,8 +2277,37 @@ function viewHome(){
       const noDay  = payoutNoDay();
       const inNoDay = itemsOf('income').filter(i=>cellVal(i.id,mk(m)) && !(+i.day)).length;
       const low = cashLow(days);
+      const calOn = state.calView !== false;
       return `<div class="sec-title"><h2>📆 ${m}월 들어오고 나가는 날</h2>
-          <button class="chip" data-act="tab" data-tab="fixed">결제일 고치기 ›</button></div>
+          <button class="chip" data-act="calToggle">${calOn? '목록으로' : '달력으로'}</button></div>
+        ${calOn? (()=>{ const C = calCells(m), first = new Date(state.year, m-1, 1).getDay();
+          const W = ['일','월','화','수','목','금','토'];
+          return `<div class="card pad">
+            <div class="cal">
+              ${W.map((w,i)=>`<div class="hd ${i===0?'sun':''}">${w}</div>`).join('')}
+              ${Array.from({length:first},()=>'<button class="pad" disabled></button>').join('')}
+              ${C.cells.map(c=>{
+                const past = c.d < today, dow = new Date(state.year, m-1, c.d).getDay();
+                return `<button class="${calTone(c.bal, C.start)} ${past?'past':''} ${c.d===today?'today':''}"
+                  ${c.g? `data-act="payoutDay" data-d="${c.d}"` : 'disabled'}
+                  title="${c.d}일 · 이때까지 ${num(c.bal)}원">
+                  <span class="dn ${dow===0?'sun':''}">${c.d}</span>
+                  <span class="mk">${c.g && c.g.in? '💰' : ''}</span>
+                  ${c.outW? `<i class="bar" style="transform:scaleX(${c.outW.toFixed(2)})"></i>`:''}
+                </button>`; }).join('')}
+            </div>
+            <div class="cal-legend">
+              <span><i style="background:#eef7f1"></i>넉넉</span>
+              <span><i style="background:#fdf3e2"></i>빠듯</span>
+              <span><i style="background:#fdecec"></i>모자람</span>
+              <span>💰 들어오는 날</span>
+              <span><i style="background:var(--spend);height:3px;border:none"></i>나가는 크기</span>
+            </div>
+            <div class="tiny muted" style="margin-top:7px;line-height:1.7">
+              칸 색은 <b>그날까지 통장에 남는 돈</b>이에요${C.start? ` — 지금 잔고 <b>${num(C.start)}원</b>에서 시작합니다.`
+                : ' — 통장 잔고를 넣으시면 실제 금액으로 봅니다(아래 💰 급여 구간).'}
+              날짜를 누르면 그 날 내역이 열려요.</div>
+          </div>`; })() : `
         <div class="card">
           ${days.map(g=>{
             const past = g.day && g.day < today, net = g.in - g.out;
@@ -2263,7 +2331,7 @@ function viewHome(){
           ${left? `<div class="sec-foot" style="border-top:none;padding-top:0">
             <span>오늘(${today}일)부터 나갈 것</span>
             <b style="font-size:14px;color:var(--spend)">${num(left)}원</b></div>`:''}
-        </div>
+        </div>`}
         ${low? `<div class="note" style="margin-top:8px">💡 <b>${low.day}일</b>이 가장 빠듯해요 —
           그때까지 들어올 돈보다 <b>${num(-low.bal)}원</b>이 더 나갑니다.
           <b>${num(-low.bal)}원</b>은 달 시작 전에 통장에 있어야 합니다.</div>`:''}
@@ -4685,6 +4753,7 @@ document.addEventListener('click', async (e)=>{
     Object.keys(state.todoDone).forEach(k=>{ if(!k.startsWith(mk(nowMonthIdx())+'|')) delete state.todoDone[k]; });
     save(); render(); toast('이번 달은 안 보여 드릴게요'); break;
   }
+  case 'calToggle': state.calView = !(state.calView !== false); save(); render(); break;
   case 'payWindowAll': openPayWindowAll(); break;
   case 'loanAssetLink': openLoanAssetLink(); break;
   case 'loanAssetLinkRun': {
@@ -5370,7 +5439,7 @@ async function fsPut(path, json, rev){
 }
 const CORE_KEYS = ['year','settings','items','cells','entries','assetRows','assetCells','limits',
                    'fixed','loans','goal','habits','habitLog','memo',
-                   'pays','itemPay','itemAsset','cash','stmt','stmtFill','payeeMap','annuals','autoFixed','todoDone'];
+                   'pays','itemPay','itemAsset','cash','stmt','stmtFill','payeeMap','annuals','autoFixed','todoDone','calView'];
 function corePayload(){
   const o = {}; CORE_KEYS.forEach(k=>o[k]=state[k]);
   return JSON.stringify(o);
