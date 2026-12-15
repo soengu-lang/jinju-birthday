@@ -1237,6 +1237,19 @@ function loanSplitAt(l, key){
   const principal = loanInterestOnly(l, key) ? 0 : Math.max(0, Math.round((+l.monthly||0) - interest));
   return { interest, principal, prevBal };
 }
+/* 가계부 항목에 걸린 대출들의 그 달 원금·이자 — 보여 주기만 하고 계산은 바꾸지 않습니다.
+   원금도 저축률에선 그대로 지출로 잡습니다(보수적으로 보기 위해). */
+function loanSplitOf(itemId, key){
+  let principal = 0, interest = 0, n = 0, only = true;
+  (state.loans||[]).forEach(l=>{
+    if(l.itemId !== itemId || !(+l.balance) || !(+l.rate) || !(+l.monthly)) return;
+    if(key > mk(nowMonthIdx()) || key < loanBaseKey(l)) return;
+    const sp = loanSplitAt(l, key);
+    principal += sp.principal; interest += sp.interest; n++;
+    if(!loanInterestOnly(l, key)) only = false;
+  });
+  return n ? { principal, interest, n, only } : null;
+}
 const loanBalanceNow = () => (state.loans||[]).reduce((s,l)=>s+loanBalanceAt(l, mk(nowMonthIdx())), 0);
 const loansNoBalance = () => (state.loans||[]).filter(l=>!(+l.balance)).length;
 const loanOfAssetRow = rowId => (state.loans||[]).find(l=>l.assetRowId===rowId);
@@ -2443,12 +2456,16 @@ function viewLedger(){
                         aRow? `💎 ${esc(aRow.owner)} ${esc(aRow.name)}${i.section==='save'?'로':'에서'}` : '',
                         fa? `🔁 고정비에서 ${num(fa)}원` : '',
                         gap? `<span style="color:var(--gold)">🔁 고정비·대출은 ${num(gap.want)}원</span>` : '',
+
                         lk? `🧊 냉장고에서 ${num(lk)}원` : '',
                         n? `상세 기록 ${n}건` : '' ].filter(Boolean).join(' · ');
           return `<button class="line-item" data-act="cell" data-id="${i.id}">
             <div class="grow"><div class="nm">${esc(i.name)}
               ${i.auto?'<span class="badge auto">자동이체</span>':''}</div>
-              ${sub? `<div class="sub">${sub}</div>`:''}</div>
+              ${sub? `<div class="sub">${sub}</div>`:''}
+              ${(()=>{ const sp = loanSplitOf(i.id, cur); if(!sp) return '';
+                return `<div class="sub">${sp.only ? `💳 이자만 ${num(sp.interest)}`
+                  : `💳 원금 ${num(sp.principal)} · 이자 ${num(sp.interest)}`}</div>`; })()}</div>
             <div class="val ${v?'':'zero'}">${v? num(v):'—'}</div></button>`;
         }).join('')}
         <div class="sec-foot">
@@ -3368,6 +3385,12 @@ function openCell(itemId){
         여기 직접 적은 <b>${num(g.has)}원</b>이 우선하고 있어요.
         <button class="btn sm block" style="margin-top:9px" data-act="cellAutoFix" data-id="${itemId}">
           ${num(g.want)}원으로 맞추기</button></div>`; })()}
+    ${(()=>{ const sp = loanSplitOf(itemId, key); if(!sp) return '';
+      return `<div class="note" style="margin-top:10px">💳 이 달 상환액 중
+        ${sp.only? `전부 <b>이자 ${num(sp.interest)}원</b>이에요 — 원금은 아직 안 줄어듭니다.`
+          : `<b>원금 ${num(sp.principal)}원</b>은 빚이 줄어든 것이고,
+             <b>이자 ${num(sp.interest)}원</b>이 실제로 사라진 돈이에요.`}
+        <span class="tiny muted">저축률·남는 돈에는 전액 그대로 지출로 잡습니다.</span></div>`; })()}
     ${lk? `<div class="note" style="margin-top:10px">🧊 냉장고 식단표에서 <b>${num(lk)}원</b>이 자동으로 더해져 있어요.
       이 금액은 냉장고 앱에서 고치면 여기도 따라 바뀝니다.</div>`:''}
     ${list.length? `<div class="field"><label>상세 기록 ${list.length}건 (합계 ${num(extra)}원)</label>
