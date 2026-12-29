@@ -488,7 +488,7 @@ function blankState(){
     items:[], cells:{}, entries:[], assetRows:[], assetCells:{},
     fixed:[], loans:[], goal:{ target:0, rate:0.05, monthlySave:0 },
     habits:[], habitLog:{}, memo:'', sync:{ enabled:false }, link:blankLink(),
-    pays:DEF_PAYS.map(p=>({...p})), itemPay:{}, itemAsset:{}, stmt:{}, stmtFill:{}, payeeMap:{}, annuals:[] };
+    pays:DEF_PAYS.map(p=>({...p})), itemPay:{}, itemAsset:{}, stmt:{}, stmtFill:{}, use:{}, payeeMap:{}, annuals:[] };
 }
 function seedState(){
   const s = blankState();
@@ -885,19 +885,29 @@ const PAYOUT_KINDS = { fixed:'🔁', loan:'💳', card:'💳', annual:'🔔' };
 const todayDay = () => new Date().getDate();
 function payoutDays(m){
   const key = mk(m), out = [];
+  /* 카드로 결제되는 고정비는 그 날 통장에서 빠지지 않습니다 — 카드 결제일에 합쳐서 나가요.
+     그 날에도 빼고 카드값에도 넣으면 같은 돈이 두 번 나간 것이 됩니다. */
+  const cards = {};
+  payList().filter(p=>p.kind==='card' && p.billDay).forEach(p=>{
+    const v = cardBillOf(p, m);
+    if(v) cards[p.id] = { pay:p, v, fixedIn:0, names:[] };
+  });
+  const cardFor = itemId => { const pid = payOf(itemId); return pid ? cards[pid] : null; };
   (state.fixed||[]).forEach(f=>{
     if(f.active === false) return;
     const amt = +f.amount||0; if(!amt) return;
+    const c = f.itemId ? cardFor(f.itemId) : null;
+    if(c){ c.fixedIn += amt; c.names.push(f.name); return; }
     out.push({ day:+f.day||0, name:f.name, sub:f.who||'', amount:amt, kind:'fixed' });
   });
   (state.loans||[]).forEach(l=>{
     const amt = +l.monthly||0; if(!amt) return;
     out.push({ day:+l.day||0, name:l.name, sub:l.owner||'', amount:amt, kind:'loan' });
   });
-  payList().filter(p=>p.kind==='card' && p.billDay).forEach(p=>{
-    const v = stmtOf(p.id,key) || paySumPeriod(p.id, m);
-    if(!v) return;
-    out.push({ day:+p.billDay, name:p.name, sub:payPeriod(p,m).label, amount:v, kind:'card' });
+  Object.values(cards).forEach(c=>{
+    out.push({ day:+c.pay.billDay, name:c.pay.name, amount:c.v, kind:'card',
+      sub: payPeriod(c.pay,m).label + (c.fixedIn? ` · 고정비 ${num(c.fixedIn)}원 포함` : ''),
+      fixedIn: c.fixedIn, fixedNames: c.names });
   });
   annualsOfMonth(m).forEach(a=>{
     const amt = +a.amount||0; if(!amt) return;
@@ -1085,7 +1095,8 @@ function paySumPeriod(payId, billM){
   const items = spendItems().filter(i=>payOf(i.id)===payId);
   let sum = 0;
   items.forEach(i=>{
-    P.cellMonths.forEach(k=>{ sum += (+state.cells[`${i.id}|${k}`] || 0) + linkVal(i.id, k); });
+    P.cellMonths.forEach(k=>{ sum += (+state.cells[`${i.id}|${k}`] || 0) + linkVal(i.id, k)
+                                   + fixedAutoVal(i.id, k); });
     state.entries.forEach(e=>{
       if(e.itemId===i.id && e.date >= P.from && e.date <= P.to) sum += +e.amount || 0;
     });
@@ -1096,6 +1107,51 @@ function paySumPeriod(payId, billM){
   const fl = (state.stmtFill||{})[`${payId}|${mk(billM)}`];
   if(fl && payOf(fl.itemId) !== payId && P.cellMonths.includes(fl.month || '')) sum += +fl.amount || 0;
   return sum;
+}
+/* ============================================================
+   💳 카드 누적 사용액 — 매 건 적는 대신 숫자 하나만
+   ------------------------------------------------------------
+   카드사 앱 첫 화면이나 결제 문자 끝의 '누적 ○○원'을 가끔 적어 두면,
+   명세서가 나오기 전에도 이 달에 얼마 쓰고 있는지 바로 보입니다.
+   가계부에 더해지는 금액이 아니라 명세서처럼 '맞춰 보는 숫자'입니다. */
+const useOf = (payId, key) => (state.use||{})[`${payId}|${key}`] || null;
+/* 그 카드로 나가는 고정비 — 누적 사용액 안에 이미 들어 있는 몫 */
+function payFixedMonthly(payId, upToDay){
+  if(!payId) return 0;
+  return (state.fixed||[]).reduce((sum,f)=>{
+    if(f.active === false || !f.itemId || payOf(f.itemId) !== payId) return sum;
+    if(upToDay !== undefined && (+f.day||0) > upToDay) return sum;
+    return sum + (+f.amount||0);
+  }, 0);
+}
+/* 이번 달 쓰는 속도 — 이대로 가면 월말에 얼마가 될지 */
+function useTrend(payId, m){
+  m = m || nowMonthIdx();
+  const u = useOf(payId, mk(m)), amt = +(u && u.amount) || 0;
+  if(!amt) return null;
+  const last = new Date(state.year, m, 0).getDate();
+  const cur  = m === nowMonthIdx();
+  const day  = cur ? Math.min(Math.max(todayDay(), 1), last) : last;
+  const fixedSoFar = payFixedMonthly(payId, day), fixedAll = payFixedMonthly(payId);
+  const free = Math.max(0, amt - fixedSoFar);           /* 내가 쓴 돈 */
+  /* 고정비는 금액이 정해져 있으니 일할로 늘리지 않고 그대로 더합니다 */
+  const freeEst = Math.round(free / day * last);
+  const est = cur ? freeEst + fixedAll : amt;
+  const prev = stmtOf(payId, mk(m-1)) || 0;
+  return { amount:amt, at:(u&&u.at)||0, day, last, free, freeEst, fixedSoFar, fixedAll, est, prev,
+           pct: prev ? Math.round((est - prev) / prev * 100) : null,
+           stale: (u&&u.at) ? Math.floor((Date.now() - u.at) / 86400000) : 999 };
+}
+/* 그 달 결제일에 빠져나갈 카드값 — 명세서 > 누적 사용액 > 적어 둔 합계 */
+function cardBillOf(pay, billM){
+  const v = stmtOf(pay.id, mk(billM));
+  if(v) return v;
+  const um = payPeriod(pay, billM).cellMonths[0];
+  if(um){
+    const t = useTrend(pay.id, +um.slice(5));
+    if(t) return t.est;
+  }
+  return paySumPeriod(pay.id, billM);
 }
 /* 차액을 넣을 항목: 결제수단에 지정한 것 → 없으면 "기타 생활비" → 없으면 생활비 마지막 */
 function fillTarget(pay){
@@ -2078,6 +2134,15 @@ function monthTodos(){
     .forEach(p=>add({ id:'stmt_'+p.id, icon:'💳', t:`${esc(p.name)} 명세서 금액 넣기`,
       s:`${m}월 ${p.billDay}일 결제 · 넣으면 빠진 소비를 찾아 드려요`, act:'tab', tab:'ledger' }));
 
+  /* 카드 사용액 — 숫자 하나면 이 달 쓰는 속도를 알 수 있습니다 */
+  payList().filter(p=>p.kind==='card' && !stmtOf(p.id,key)).forEach(p=>{
+    const t = useTrend(p.id);
+    if(t && t.stale < 4) return;
+    add({ id:'use_'+p.id, icon:'💳',
+      t: t? `${esc(p.name)} 쓴 돈 본 지 ${t.stale}일 됐어요` : `${esc(p.name)} 지금까지 쓴 돈 넣기`,
+      s:'카드사 앱 첫 화면의 누적 금액을 그대로 넣으면 10초면 끝나요', act:'tab', tab:'ledger' });
+  });
+
   /* 대출 — 잔액이 두 달 넘게 묵었으면 은행 문자로 */
   (state.loans||[]).filter(l=>(+l.balance) && l.balanceAsOf &&
       (m - (+String(l.balanceAsOf).slice(5) || m)) >= 2)
@@ -2158,6 +2223,23 @@ function viewHome(){
           </div>`).join('')}
         </div>`;
     })()}
+
+    ${(()=>{
+      const cards = payList().filter(p=>p.kind==='card' && useTrend(p.id));
+      if(!cards.length) return '';
+      return `<div class="card">
+        <div class="sec-head"><div class="t">💳 이번 달 카드</div>
+          <div class="v tiny muted" style="font-weight:700">${nowMonthIdx()}월 ${todayDay()}일까지</div></div>
+        ${cards.map(p=>{ const t = useTrend(p.id), up = t.pct !== null && t.pct > 0;
+          return `<button class="line-item" data-act="tab" data-tab="ledger">
+            <div class="grow" style="min-width:0">
+              <div class="nm">💳 ${esc(p.name)}</div>
+              <div class="sub">이 속도면 ${t.last}일에 <b>${num(t.est)}</b>원${
+                t.pct !== null? ` · 지난달보다 <span style="color:${up?'var(--spend)':'var(--income)'}">${up?'+':''}${t.pct}%</span>`:''}</div>
+              ${t.fixedSoFar? `<div class="sub">그 중 고정비 ${num(t.fixedSoFar)} · 내가 쓴 돈 ${num(t.free)}</div>`:''}
+            </div>
+            <div class="val">${num(t.amount)}</div></button>`; }).join('')}
+      </div>`; })()}
 
     ${(()=>{
       const F = payWindowFlow();
@@ -2502,6 +2584,29 @@ function viewLedger(){
   </section>`;
 }
 /* 명세서 금액을 넣었을 때 나오는 안내 — 글자 치는 동안 이 조각만 다시 그린다 */
+/* 누적 사용액을 넣으면: 고정비 몫과 내가 쓴 돈을 갈라 보여 주고, 이 속도면 월말에 얼마일지 */
+function useOutHTML(p){
+  const t = useTrend(p.id);
+  if(!t) return `<div class="tiny muted" style="margin-top:6px">
+    카드사 앱 첫 화면이나 결제 문자 끝의 <b>누적 ○○원</b>을 그대로 넣어 보세요 —
+    명세서가 나오기 전에 이 달 쓰는 속도를 알려드려요.</div>`;
+  const up = t.pct !== null && t.pct > 0;
+  return `<div class="tiny" style="margin-top:6px;line-height:1.75">
+    ${t.fixedSoFar? `그 중 고정비 <b>${num(t.fixedSoFar)}</b>원 · 내가 쓴 돈 <b>${num(t.free)}</b>원<br>`:''}
+    <span style="color:${up?'var(--spend)':'var(--income)'};font-weight:800">
+      이 속도면 ${t.last}일에 약 ${num(t.est)}원</span>
+    ${t.pct !== null? ` · 지난달 ${num(t.prev)}원보다 <b>${up?'+':''}${t.pct}%</b>`:''}
+    <span class="muted"><br>${t.day}일까지 기준${t.stale>=2? ` · ${t.stale}일 전에 넣은 숫자예요`:''}</span></div>`;
+}
+/* 누적 사용액 — 통장 잔고·명세서와 같은 방식(치는 즉시 담기, 사파리 대응) */
+function saveUse(t){
+  const v = parseAmount(t.value) || 0, k = `${t.dataset.use}|${mk(ui.m)}`;
+  state.use = state.use || {};
+  if(v) state.use[k] = { amount:v, at:Date.now() }; else delete state.use[k];
+  save();
+  const p = payById(t.dataset.use), out = $(`[data-use-out="${t.dataset.use}"]`);
+  if(p && out) out.innerHTML = useOutHTML(p);
+}
 function stmtOutHTML(p, cur){
   const sum = paySumPeriod(p.id, ui.m), st = stmtOf(p.id, cur), diff = st - sum;
   const tgt = itemById(fillTarget(p)), fl = fillOf(p.id, cur);
@@ -2556,6 +2661,14 @@ function payReconcile(cur){
             ${p.billDay? `${ui.m}월 ${p.billDay}일 결제 · <b>${esc(P.label)}</b>` : esc(P.label)}
             ${p.billDay? '' : ' · <span style="color:var(--gold)">결제일을 넣으면 사용 기간에 맞춰 비교해요</span>'}
           </div>
+          ${p.kind==='card' && ui.m === nowMonthIdx() ? `
+          <div class="row" style="margin-top:7px">
+            <input class="grow" data-use="${p.id}" data-money inputmode="numeric"
+              placeholder="지금까지 쓴 돈 (카드사 앱 · 문자의 누적)"
+              value="${(useOf(p.id, cur)||{}).amount? num(useOf(p.id,cur).amount):''}"
+              style="padding:8px 10px;font-size:13px">
+          </div>
+          <div data-use-out="${p.id}">${useOutHTML(p)}</div>`:''}
           <div class="row" style="margin-top:7px">
             <input class="grow" data-stmt="${p.id}" data-money inputmode="numeric"
               placeholder="${p.kind==='card'?'카드 명세서 금액':'이 달 나간 금액'}"
@@ -5264,6 +5377,7 @@ document.addEventListener('input', e=>{
     t.value = v? (+v).toLocaleString('ko-KR') : '';
   }
   if(t.dataset.stmt !== undefined) saveStmt(t);
+  if(t.dataset.use  !== undefined) saveUse(t);
   if(t.dataset.cash !== undefined) saveCash(t);
 });
 document.addEventListener('change', e=>{
@@ -5280,6 +5394,7 @@ document.addEventListener('change', e=>{
   }
   /* 💳 명세서 금액 · 결제수단 지정 */
   if(t.dataset.stmt !== undefined){ saveStmt(t); return; }
+  if(t.dataset.use  !== undefined){ saveUse(t);  return; }
   if(t.dataset.cash !== undefined){ saveCash(t); return; }
   if(t.dataset.itemPay !== undefined){
     state.itemPay = state.itemPay||{};
@@ -5462,7 +5577,7 @@ async function fsPut(path, json, rev){
 }
 const CORE_KEYS = ['year','settings','items','cells','entries','assetRows','assetCells','limits',
                    'fixed','loans','goal','habits','habitLog','memo',
-                   'pays','itemPay','itemAsset','cash','stmt','stmtFill','payeeMap','annuals','autoFixed','todoDone','calView'];
+                   'pays','itemPay','itemAsset','cash','stmt','use','stmtFill','payeeMap','annuals','autoFixed','todoDone','calView'];
 function corePayload(){
   const o = {}; CORE_KEYS.forEach(k=>o[k]=state[k]);
   return JSON.stringify(o);
@@ -5544,6 +5659,7 @@ state.habitLog = state.habitLog || {};
 if(!state.pays) state.pays = DEF_PAYS.map(p=>({...p}));
 state.itemPay = state.itemPay || {};
 state.stmt = state.stmt || {};
+state.use = state.use || {};
 state.stmtFill = state.stmtFill || {};
 state.payeeMap = state.payeeMap || {};
 state.annuals = state.annuals || [];
