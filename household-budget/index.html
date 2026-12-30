@@ -1872,33 +1872,50 @@ const invDebts = () => ((state.inv?.enabled && state.inv.rows) || [])
    '주택대출' 과 '미래에셋 주택' 처럼 한쪽이 다른 쪽을 통째로 품지 않아도
    사람 눈에는 같은 대출입니다. 가장 길게 겹치는 토막으로 견줍니다. */
 const LOAN_GENERIC = ['대출','상환','원리금','신용','담보','은행','뱅크'];
-function overlapLen(a, b){
+/* 흔한 말은 견주기 전에 아예 떼어 냅니다.
+   토막이 통째로 '대출'일 때만 거르면, 같은 꼬리말로 끝나는 서로 다른 두 상품이
+   세 글자쯤 붙어 한 대출로 잡힙니다. 그러면 '맞추기'가 남의 잔액을 덮어씁니다. */
+const LOAN_BARE = new RegExp(LOAN_GENERIC.join('|'), 'g');
+const loanBare = x => String(x||'').replace(/\s/g,'').replace(LOAN_BARE,'');
+function overlapLen(a0, b0){
+  const a = loanBare(a0), b = loanBare(b0);
   let best = 0;
   for(let i=0;i<a.length;i++){
     for(let j=i+best+1;j<=a.length;j++){
       const piece = a.slice(i,j);
       if(!b.includes(piece)) break;
-      if(piece.length > best && !LOAN_GENERIC.includes(piece)) best = piece.length;
+      if(piece.length > best) best = piece.length;
     }
   }
   return best;
 }
-function loanMatch(r){
-  const n = String(r.name||'').replace(/\s/g,'');
-  if(!n) return null;
-  let best = null, score = 0;
-  (state.loans||[]).forEach(l=>{
-    const m = String(l.name||'').replace(/\s/g,'');
-    const bank = String(l.bank||'').replace(/\s/g,'');
-    const sc = Math.max(overlapLen(n, m), bank ? overlapLen(n, bank) : 0);
-    if(sc > score){ score = sc; best = l; }
+function loanScore(r, l){
+  const n = String(r.name||'');
+  return Math.max(overlapLen(n, l.name||''), l.bank ? overlapLen(n, l.bank) : 0);
+}
+/* 한 가계부 대출을 두 줄이 가져가면 나중 줄이 앞 줄을 덮어씁니다.
+   점수가 높은 쪽이 임자고, 밀린 쪽은 짝 없음으로 둡니다(새로 만들어 주면 됩니다). */
+function loanMatchMap(){
+  const pairs = [];
+  invDebts().forEach(r=>{
+    (state.loans||[]).forEach(l=>{
+      const sc = loanScore(r, l);
+      if(sc >= 2) pairs.push({ r, l, sc });
+    });
   });
-  return score >= 2 ? best : null;      /* 두 글자 넘게 겹쳐야 같은 대출로 봅니다 */
+  pairs.sort((a,b)=>b.sc - a.sc);
+  const byRow = new Map(), usedL = new Set();
+  pairs.forEach(x=>{
+    if(byRow.has(x.r) || usedL.has(x.l)) return;
+    byRow.set(x.r, x.l); usedL.add(x.l);
+  });
+  return byRow;
 }
 /* 자산 앱 대출 → 가계부 대출 맞추기 계획 */
 function loanPlan(){
+  const map = loanMatchMap();
   return invDebts().map(r=>{
-    const l = loanMatch(r);
+    const l = map.get(r) || null;
     const rate = +r.rate || (l ? (+l.rate||0)*100 : 0);      /* 자산 앱은 %, 가계부는 소수 */
     return { r, l, bal:Math.round(+r.loan||0), rate,
              interest: Math.round((+r.loan||0) * rate / 100 / 12),
@@ -5387,8 +5404,19 @@ document.addEventListener('click', async (e)=>{
   case 'aCell': openAssetCell(id); break;
   case 'saveAsset': {
     const v = parseAmount($('#aAmt').value), key = `${id}|${ui.aKey}`;
-    if(isFinite(v) && $('#aAmt').value.trim()!=='') state.assetCells[key] = v; else delete state.assetCells[key];
-    save(); closeModal(); render(); toast('저장했어요'); break;
+    const has = isFinite(v) && $('#aAmt').value.trim()!=='';
+    if(has) state.assetCells[key] = v; else delete state.assetCells[key];
+    /* 부채 줄을 고쳤으면 이어진 대출 잔액도 같은 값으로.
+       한쪽만 바뀌면 다음에 '맞추기'를 누를 때 고친 값이 도로 돌아갑니다. */
+    let moved = '';
+    if(has && ui.aKey !== 'init'){
+      const L = loanOfAssetRow(id);
+      if(L && Math.round(+L.balance||0) !== Math.round(v)){
+        L.balance = Math.round(v); L.balanceAsOf = ui.aKey; moved = L.name;
+      }
+    }
+    save(); closeModal(); render();
+    toast(moved? `저장했어요 · 💳 ${moved} 잔액도 ${num(v)}원으로` : '저장했어요'); break;
   }
   case 'aSame': { state.assetCells[`${id}|${ui.aKey}`] = assetCarry(id, ui.aKey).v;
     save(); closeModal(); render(); toast('지난달 값으로 채웠어요'); break; }
