@@ -617,13 +617,15 @@ const STMT_NOISE = [
   /승인취소|취소승인|정상승인|승인|체크|신용|국내|해외/g,
   /[가-힣]\*+[가-힣]?\s*님?/g, /\(\d{2,4}\)/g, /\d{4}\*+\d*/g, /\*{2,}\d*/g
 ];
-const DATE_PAT = /(20\d\d)\s*[.\-\/년]\s*(\d{1,2})\s*[.\-\/월]\s*(\d{1,2})|(\d{1,2})\s*[.\-\/월]\s*(\d{1,2})\s*일?/;
+/* 2026-12-29 · 2026.12.29 · 26.12.29(카드 앱) · 12.29 · 12월 29일 */
+const DATE_PAT = /(20\d\d)\s*[.\-\/년]\s*(\d{1,2})\s*[.\-\/월]\s*(\d{1,2})|(\d{2})\s*[.\-\/]\s*(\d{1,2})\s*[.\-\/]\s*(\d{1,2})(?!\d)|(\d{1,2})\s*[.\-\/월]\s*(\d{1,2})\s*일?/;
 function grabDate(t){
   const m = t.match(DATE_PAT);
   if(!m) return '';
   let y, mo, d;
   if(m[1]){ y=+m[1]; mo=+m[2]; d=+m[3]; }
-  else { y = state.year || today().getFullYear(); mo=+m[4]; d=+m[5]; }
+  else if(m[4]){ y = 2000 + (+m[4]); mo=+m[5]; d=+m[6]; }
+  else { y = state.year || today().getFullYear(); mo=+m[7]; d=+m[8]; }
   if(!(mo>=1 && mo<=12 && d>=1 && d<=31)) return '';
   return `${y}-${pad2(mo)}-${pad2(d)}`;
 }
@@ -744,6 +746,7 @@ function parseStatement(raw){
   const close = () => {
     if(cur && isFinite(cur.amount) && cur.amount>0){
       cur.memo = cleanMemo(cur.memo);
+      cur.guessedDate = !cur.hasDate;        /* 제 날짜 없이 앞 건에서 물려받은 것 */
       if(!cur.date) cur.date = lastDate || iso(today());
       out.push(cur);
     }
@@ -772,6 +775,8 @@ function parseStatement(raw){
     const tNoDate = d ? t.replace(new RegExp(DATE_PAT.source,'g'),' ') : t;
     const a = grabAmount(tNoDate);
     if(!cur) cur = start();
+    /* '거래취소'는 금액 줄이 아니라 그 아래 날짜 줄에 찍히기도 합니다 */
+    if(cancel && isFinite(cur.amount)) cur.skip = '취소 건';
     if(d){
       if(isFinite(cur.amount)){
         /* 앱 화면을 복사하면 '가맹점 → 금액 → 날짜' 순으로 오기도 합니다.
@@ -779,7 +784,7 @@ function parseStatement(raw){
         const back = !cur.hasDate;
         close();
         if(back){
-          if(out.length) out[out.length-1].date = d;
+          if(out.length){ out[out.length-1].date = d; out[out.length-1].guessedDate = false; }
           lastDate = d; cur = start(); cur.date = '';
           return;
         }
@@ -4285,6 +4290,7 @@ function openTaxPicker(){
 
 /* ---------- 5-4-1. 📋 카드·계좌 내역 붙여넣기 ---------- */
 let stmtDraft = null;
+let stmtFromOcr = false;          /* 캡처에서 읽은 것은 숫자를 꼭 눈으로 보게 합니다 */
 /* 카드사·은행 파일은 한글이 EUC-KR(CP949)로 저장된 경우가 많아 둘 다 시도한다 */
 function decodeSmart(buf){
   const utf8 = new TextDecoder('utf-8').decode(buf);
@@ -4324,12 +4330,95 @@ async function readStatementFile(file){
   }
   return decodeSmart(await file.arrayBuffer());
 }
+/* ---------- 📷 캡처에서 읽기 ----------
+   카드 앱 이용내역 캡처는 세로로 아주 깁니다(폭 500 · 높이 8000 같은).
+   긴 쪽에 맞춰 줄이면 글자가 뭉개지므로, 폭을 키우고 세로로 잘라서 차례로 읽습니다. */
+const OCR_W = 1400;            /* 읽기 좋은 가로 폭 */
+const OCR_SLICE = 1400;        /* 원본 기준 한 번에 읽을 높이 */
+const OCR_OVER = 40;           /* 잘린 글자가 사라지지 않게 겹치는 높이 */
+function loadImage(file){
+  return new Promise((res, rej)=>{
+    const fr = new FileReader();
+    fr.onload = () => { const img = new Image();
+      img.onload = () => res(img);
+      img.onerror = () => rej(new Error('사진을 열지 못했어요')); img.src = fr.result; };
+    fr.onerror = () => rej(new Error('사진을 읽지 못했어요')); fr.readAsDataURL(file);
+  });
+}
+/* 한 장을 세로로 나눈 조각들 — 각 조각은 OCR 에 바로 넣을 수 있는 그림 */
+function ocrSlices(img){
+  const scale = Math.min(4, Math.max(1, OCR_W / img.width));
+  const step = Math.max(200, OCR_SLICE), out = [];
+  for(let y = 0; y < img.height; y += step){
+    const h = Math.min(step + OCR_OVER, img.height - y);
+    if(h < 24) break;
+    const c = document.createElement('canvas');
+    c.width = Math.round(img.width * scale); c.height = Math.round(h * scale);
+    const g = c.getContext('2d');
+    g.imageSmoothingQuality = 'high';
+    g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(img, 0, y, img.width, h, 0, 0, c.width, c.height);
+    out.push(c.toDataURL('image/png'));
+  }
+  return out;
+}
+/* 겹쳐 읽은 줄이 두 번 들어가지 않게 이어 붙입니다.
+   같은 자리를 두 번 읽으면 글자가 조금씩 다르게 나오므로, 기호·공백을 털어내고 견줍니다. */
+const ocrKey = l => String(l||'').replace(/[^0-9a-zA-Z가-힣]/g,'');
+function joinOcr(parts){
+  const lines = [];
+  parts.forEach(t=>{
+    const ls = String(t||'').split(/\r?\n/).map(l=>l.trim()).filter(Boolean);
+    let from = 0;
+    outer:
+    for(let n = Math.min(8, ls.length, lines.length); n > 0; n--){
+      const tail = lines.slice(-n).map(ocrKey), head = ls.slice(0, n).map(ocrKey);
+      for(let i = 0; i < n; i++){
+        const a = tail[i], b = head[i];
+        if(!a || !b || !(a === b || a.includes(b) || b.includes(a))) continue outer;
+      }
+      from = n; break;
+    }
+    for(let i = from; i < ls.length; i++) lines.push(ls[i]);
+  });
+  return lines.join('\n');
+}
+async function stmtOcr(files){
+  const say = h => { const m = $('#stmtMsg'); if(m) m.innerHTML = h; };
+  const list = [...files];
+  try{
+    say('사진 준비 중…');
+    if(!window.Tesseract)
+      await loadScript('https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js');
+    const parts = [];
+    for(let n = 0; n < list.length; n++){
+      const img = await loadImage(list[n]);
+      const slices = ocrSlices(img);
+      for(let i = 0; i < slices.length; i++){
+        const of = list.length > 1 ? `사진 ${n+1}/${list.length} · ` : '';
+        say(`${of}글자 읽는 중… ${i+1}/${slices.length}`);
+        const { data } = await window.Tesseract.recognize(slices[i], 'kor+eng');
+        parts.push(data.text || '');
+      }
+    }
+    const text = smsTidy(joinOcr(parts));
+    if($('#stmtBox')) $('#stmtBox').value = text;
+    const rows = parseStatement(text);
+    if(rows.length){ stmtFromOcr = true; buildStmtDraft(text); return; }
+    say('글자는 읽었는데 금액을 못 찾았어요. 위 칸을 보고 고치거나, 화면을 복사해 붙여넣어 주세요.');
+  }catch(err){
+    say(`<span style="color:var(--spend)">읽지 못했어요 — ${esc(err.message||'오류')}</span>
+      · 인터넷이 되는지 보시고, 안 되면 화면을 복사해 붙여넣어 주세요.`);
+  }
+}
 function openPasteTx(){
-  stmtDraft = null;
+  stmtDraft = null; stmtFromOcr = false;
   openModal(`<div class="modal">
     <div class="mhead"><h3>카드·계좌 내역 붙여넣기</h3><button class="x" data-act="close">✕</button></div>
     <div class="note">🏦 <b>은행 앱</b>: 거래내역 화면에서 길게 눌러 전체 선택 → 복사 → 여기에 붙여넣기<br>
-      💳 <b>카드 문자</b>: 결제 문자 여러 통을 한꺼번에 붙여넣어도 됩니다<br>
+      💳 <b>카드 문자</b>: 결제 문자 여러 통을 한꺼번에 붙여넣어도 됩니다<br>      📷 <b>카드 앱 화면</b>: 복사가 안 되면 캡처해서 <b>📷 캡처에서 읽기</b> — 여러 장 한 번에 됩니다.
+      <b style="color:var(--gold)">이용내역 목록만</b> 찍어 주세요 — 아래 분류별 요약까지 찍으면
+      같은 돈이 두 번 들어갑니다. 긴 캡처는 1~3분 걸리고 인터넷이 있어야 합니다<br>
       📄 <b>카드사·은행에서 받은 파일</b>(엑셀·CSV)은 아래 <b>📄 파일 열기</b>로 바로 불러오세요</div>
     <div class="field"><label>여기에 붙여넣기</label>
       <textarea id="stmtBox" style="min-height:170px;font-size:11px;font-family:ui-monospace,monospace"
@@ -4337,10 +4426,13 @@ function openPasteTx(){
 스타벅스   -5,600
 관리비     -250,000
 급여       +3,200,000"></textarea></div>
-    <div class="row" style="margin-top:10px">
+    <div class="row wrap" style="margin-top:10px">
       <button class="btn grow" data-act="stmtParse">다음 (읽어보기)</button>
       <button class="btn ghost" data-act="stmtFileBtn">📄 파일 열기</button>
+      <button class="btn ghost" data-act="stmtShot">📷 캡처에서 읽기</button>
     </div>
+    <input type="file" id="stmtShot" accept="image/*" multiple class="hidden">
+    <div id="stmtMsg" class="tiny muted" style="margin-top:7px;line-height:1.7"></div>
     <input type="file" id="stmtFile" class="hidden"
       accept=".csv,.tsv,.txt,.xls,.xlsx,text/csv,text/plain,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
     <div class="tiny muted" style="margin-top:8px;line-height:1.7">
@@ -4370,6 +4462,9 @@ function drawStmtPreview(){
   openModal(`<div class="modal">
     <div class="mhead"><h3>${list.length}건을 읽었어요</h3><button class="x" data-act="close">✕</button></div>
     <div class="tiny muted">넣을 항목만 확인해 주세요. <b>넣지 않음</b>으로 두면 건너뜁니다.</div>
+    ${stmtFromOcr? `<div class="note" style="margin-top:9px">📷 <b>캡처에서 글자를 읽은 것</b>이라
+      금액이나 날짜가 틀릴 수 있어요 — 넣기 전에 한 번 훑어봐 주세요.
+      틀린 줄은 <b>넣지 않음</b>으로 두고, <b>← 다시 붙여넣기</b>에서 글자를 고칠 수 있습니다.</div>`:''}
     <div class="card" style="margin-top:10px;max-height:340px;overflow-y:auto">
       ${list.length? list.map((r,i)=>`<div class="bline">
         <div class="t">
@@ -4385,8 +4480,9 @@ function drawStmtPreview(){
         </div>
       </div>`).join('') : `<div class="empty">읽어낸 내역이 없어요.<br>붙여넣은 내용에 날짜와 금액이 있는지 확인해 주세요.</div>`}
     </div>
-    <div class="tiny muted" style="margin-top:8px">
-      넣을 것: <b>${use.length}건</b> · 지출 ${num(sum)}원${inc? ` · 수입 ${num(inc)}원`:''}</div>
+    <div class="${stmtFromOcr?'note':'tiny muted'}" style="margin-top:8px">
+      넣을 것: <b>${use.length}건</b> · 지출 <b>${num(sum)}원</b>${inc? ` · 수입 ${num(inc)}원`:''}
+      ${stmtFromOcr? '<br>이 합계를 <b>카드 앱에 뜬 총액과 견줘 보세요.</b> 많이 다르면 분류별 요약까지 찍힌 것일 수 있어요.':''}</div>
     <button class="btn block" style="margin-top:11px" data-act="stmtRun">${use.length}건 넣기</button>
     <button class="btn ghost block sm" style="margin-top:7px" data-act="pasteTx">← 다시 붙여넣기</button>
   </div>`);
@@ -4398,7 +4494,21 @@ function buildStmtDraft(text){
   stmtDraft = recs.map(r=>{
     const guess = guessItemFor(r.memo, r.type, r.raw);
     const dup = have.has(`${r.date}|${Math.round(r.amount)}|${r.memo}`);
-    return { ...r, dup, item: (r.skip || dup) ? '__skip__' : (guess || '') };
+    /* 캡처에는 '이번 달 합계'·분류별 합계도 같이 찍힙니다. 거래 줄과 달리 날짜가 없어서
+       그것으로 가려냅니다 — 한 건이라도 합계가 섞여 들어가면 그 달이 통째로 틀어집니다. */
+    const noDate = stmtFromOcr && r.guessedDate;
+    return { ...r, dup, noDate, skip: r.skip || (noDate ? '날짜가 없어요 (합계 줄일 수 있어요)' : ''),
+             item: (r.skip || dup || noDate) ? '__skip__' : (guess || '') };
+  });
+  /* 캡처를 조각내어 읽으면 경계의 거래가 두 번 잡히곤 합니다.
+     바로 옆에 날짜·금액이 똑같은 줄이 또 있으면 겹쳐 읽은 것으로 보고 빼 둡니다. */
+  if(stmtFromOcr) stmtDraft.forEach((r,i)=>{
+    if(r.item === '__skip__') return;
+    for(let j = Math.max(0, i-4); j < i; j++){
+      const q = stmtDraft[j];
+      if(q.noDate || q.date !== r.date || q.amount !== r.amount) continue;
+      r.skip = '바로 위와 겹쳐요 (두 번 읽혔을 수 있어요)'; r.item = '__skip__'; return;
+    }
   });
   drawStmtPreview();
 }
@@ -4767,6 +4877,7 @@ document.addEventListener('click', async (e)=>{
   case 'pasteTx': openPasteTx(); break;
   case 'stmtParse': buildStmtDraft($('#stmtBox').value); break;
   case 'stmtFileBtn': $('#stmtFile').click(); break;
+  case 'stmtShot':    $('#stmtShot').click(); break;
   case 'stmtRun': runStmtImport(); break;
 
   /* ---- 💳 카드 대조 ---- */
@@ -5403,6 +5514,11 @@ document.addEventListener('change', e=>{
   if(t.id === 'smsFile'){
     const f = t.files?.[0]; t.value = '';
     if(f) smsOcr(f);
+    return;
+  }
+  if(t.id === 'stmtShot'){
+    const fs2 = [...(t.files||[])]; t.value = '';
+    if(fs2.length) stmtOcr(fs2);
     return;
   }
   if(t.dataset.stmtItem !== undefined){
