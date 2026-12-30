@@ -4500,14 +4500,25 @@ function buildStmtDraft(text){
   const recs = parseStatement(text);
   if(!recs.length){ toast('날짜와 금액을 찾지 못했어요'); return; }
   const have = new Set(state.entries.map(e=>`${e.date}|${Math.round(e.amount)}|${(e.memo||'').trim()}`));
+  /* 같은 결제를 다른 데서 두 번 가져오는 일이 흔합니다 — 결제 알림 메일로 한 번, 한 달 뒤
+     카드 명세서로 또 한 번. 가맹점 이름은 출처마다 달라서('무신사' vs '주식회사 무신사페이먼츠')
+     이름까지 맞춰 보면 못 잡습니다. 날짜와 금액이 같으면 일단 빼 두고 눈으로 고르게 합니다. */
+  const near = {};
+  state.entries.forEach(e=>{
+    const k = `${e.date}|${Math.round(e.amount)}`;
+    (near[k] = near[k] || []).push((e.memo||'').trim() || '(내용 없음)');
+  });
   stmtDraft = recs.map(r=>{
     const guess = guessItemFor(r.memo, r.type, r.raw);
     const dup = have.has(`${r.date}|${Math.round(r.amount)}|${r.memo}`);
+    const twin = !dup && near[`${r.date}|${Math.round(r.amount)}`];
     /* 캡처에는 '이번 달 합계'·분류별 합계도 같이 찍힙니다. 거래 줄과 달리 날짜가 없어서
        그것으로 가려냅니다 — 한 건이라도 합계가 섞여 들어가면 그 달이 통째로 틀어집니다. */
     const noDate = stmtFromOcr && r.guessedDate;
-    return { ...r, dup, noDate, skip: r.skip || (noDate ? '날짜가 없어요 (합계 줄일 수 있어요)' : ''),
-             item: (r.skip || dup || noDate) ? '__skip__' : (guess || '') };
+    const twinMsg = twin ? `같은 날 같은 금액이 이미 있어요 — ${twin[0]}` : '';
+    return { ...r, dup, noDate, twin: !!twin,
+             skip: r.skip || (noDate ? '날짜가 없어요 (합계 줄일 수 있어요)' : twinMsg),
+             item: (r.skip || dup || noDate || twin) ? '__skip__' : (guess || '') };
   });
   /* 캡처를 조각내어 읽으면 경계의 거래가 두 번 잡히곤 합니다.
      바로 옆에 날짜·금액이 똑같은 줄이 또 있으면 겹쳐 읽은 것으로 보고 빼 둡니다. */
