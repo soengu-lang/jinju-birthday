@@ -540,7 +540,13 @@ const linkVal = (itemId, key) =>
 function autoRawVal(itemId){
   let sum = 0;
   (state.fixed||[]).forEach(f=>{ if(f.active!==false && f.itemId===itemId) sum += +f.amount||0; });
-  (state.loans||[]).forEach(l=>{ if(l.itemId===itemId) sum += +l.monthly||0; });
+  /* 이어 둔 고정비가 이미 같은 항목으로 세고 있으면 대출은 빼야 두 번 안 셉니다 */
+  (state.loans||[]).forEach(l=>{
+    if(l.itemId!==itemId) return;
+    const f = fixedOfLoan(l.id);
+    if(f && f.itemId===itemId) return;
+    sum += +l.monthly||0;
+  });
   return sum;
 }
 function fixedAutoVal(itemId, key){
@@ -871,7 +877,12 @@ function autoMatchAll(){
 /* 고정비와 대출이 같은 가계부 항목을 보고 있으면 두 번 세질 수 있다 */
 function autoDupItems(){
   const fx = new Set((state.fixed||[]).filter(f=>f.active!==false && f.itemId).map(f=>f.itemId));
-  return [...new Set((state.loans||[]).filter(l=>l.itemId && fx.has(l.itemId)).map(l=>l.itemId))];
+  /* 이어 둔 짝은 autoRawVal 이 한 번만 세므로 더 이상 경고할 일이 아닙니다 */
+  return [...new Set((state.loans||[]).filter(l=>{
+    if(!l.itemId || !fx.has(l.itemId)) return false;
+    const f = fixedOfLoan(l.id);
+    return !(f && f.itemId===l.itemId);
+  }).map(l=>l.itemId))];
 }
 const fixedLinkedCount = () => (state.fixed||[]).filter(f=>f.itemId && itemById(f.itemId)).length
                              + (state.loans||[]).filter(l=>l.itemId && itemById(l.itemId)).length;
@@ -1331,6 +1342,44 @@ function loanSplitOf(itemId, key){
     if(!loanInterestOnly(l, key)) only = false;
   });
   return n ? { principal, interest, n, only } : null;
+}
+/* ============================================================
+   💳 대출 ↔ 🔁 고정비 잇기
+   ------------------------------------------------------------
+   같은 대출이 세 군데에 따로 적혀 있었습니다 — 대출 탭(월 납입액),
+   고정비 탭(같은 금액), 자산 탭 부채 줄(잔액). 금리가 바뀌거나 상환액이
+   달라지면 세 군데를 다 고쳐야 했고, 한 군데만 고치면 소리 없이 어긋났습니다.
+
+   고정비 줄에 loanId 를 달아 둡니다. 그러면
+     · 월 납입액은 어느 쪽에서 고쳐도 양쪽이 같이 바뀌고
+     · 가계부 자동 반영에서 같은 돈을 두 번 세지 않으며
+     · 자산 부채 줄은 이미 assetCarry 가 대출 잔액에서 끌어다 씁니다.
+   ============================================================ */
+const fixedOfLoan = loanId => (state.fixed||[]).find(f=>f.loanId===loanId && f.active!==false);
+const loanOfFixed = f => f && f.loanId ? (state.loans||[]).find(l=>l.id===f.loanId) : null;
+/* 월 납입액을 양쪽에 같은 값으로 */
+function syncLoanAmount(loanId, amount){
+  const l = (state.loans||[]).find(x=>x.id===loanId);
+  if(l) l.monthly = amount;
+  (state.fixed||[]).forEach(f=>{ if(f.loanId===loanId) f.amount = amount; });
+}
+/* 아직 안 이어졌는데 짝이 뻔한 대출·고정비.
+   금액이 똑같으면 거의 확실합니다(314,703원이 우연히 겹치지는 않습니다).
+   금액이 다르면 이름이 2글자 넘게 겹칠 때만 — '대출'·'신용' 같은 흔한 말은 떼고 봅니다. */
+function loanFixPairs(){
+  const freeF = (state.fixed||[]).filter(f=>!f.loanId && f.active!==false);
+  const out = [];
+  (state.loans||[]).forEach(l=>{
+    if(fixedOfLoan(l.id)) return;
+    const taken = new Set(out.map(p=>p.fixed.id));
+    const pool = freeF.filter(f=>!taken.has(f.id));
+    const same = pool.filter(f=>(+f.amount||0) === (+l.monthly||0) && +l.monthly);
+    if(same.length === 1){ out.push({ loan:l, fixed:same[0], why:'금액이 같아요' }); return; }
+    const byName = matchRowByName(l.name, same.length? same : pool);
+    if(byName) out.push({ loan:l, fixed:byName,
+      why: (+byName.amount||0) === (+l.monthly||0) ? '금액이 같아요' : '이름이 비슷해요' });
+  });
+  return out;
 }
 const loanBalanceNow = () => (state.loans||[]).reduce((s,l)=>s+loanBalanceAt(l, mk(nowMonthIdx())), 0);
 const loansNoBalance = () => (state.loans||[]).filter(l=>!(+l.balance)).length;
@@ -2823,7 +2872,10 @@ function viewAsset(){
                 : c.moved? `<div class="sub">${assetKeyLabel(c.from)} 값에서 ${
                     assetMoveItems(r.id, c.from, cur).slice(0,3).map(x=>`${esc(x.name)} ${x.v<0?'−':'+'}${num(Math.abs(x.v))}`).join(' · ')
                   }${assetMoveItems(r.id, c.from, cur).length>3? ' …':''}</div>`
-                : c.carried && c.v? `<div class="sub">${assetKeyLabel(lastKeyWithValue(r.id,cur))} 값 이어짐</div>`:''}</div>
+                : c.carried && c.v? `<div class="sub">${assetKeyLabel(lastKeyWithValue(r.id,cur))} 값 이어짐</div>`:''}
+              ${(()=>{ /* 대출과 이어는 뒀는데 잔액이 비어 있으면 자동 계산이 돌지 않습니다 */
+                const L = loanOfAssetRow(r.id);
+                return (L && !(+L.balance))? `<div class="sub" style="color:var(--gold)">💳 ${esc(L.name)} 잔액을 넣으면 이 줄이 저절로 따라와요</div>`:''; })()}</div>
             <div class="val ${raw===undefined? (c.v?'carry':'zero') : ''}">${c.v? num(c.v):'—'}</div></button>`;
         }).join('')}
         <div class="sec-foot"><button class="chip line" data-act="addAssetRow" data-owner="${esc(o)}">＋ 항목 추가</button>
@@ -2924,7 +2976,8 @@ function viewFixed(){
             <div class="grow">
               <div class="nm">${linked? '<span title="가계부에 자동 반영" style="opacity:.55;font-size:11px">🔁</span> ':''}${esc(f.name)}
                 ${st? `<span class="badge ${st.cls}">${esc(st.label)}</span>`:''}</div>
-              <div class="sub">${[esc(f.who||''), f.day? `매달 ${f.day}일`:'', f.memo? esc(f.memo):''].filter(Boolean).join(' · ')}
+              <div class="sub">${[esc(f.who||''), f.day? `매달 ${f.day}일`:'', f.memo? esc(f.memo):'',
+                  loanOfFixed(f)? `💳 ${esc(loanOfFixed(f).name)}와 이어짐` : ''].filter(Boolean).join(' · ')}
                 ${!linked && state.autoFixed!==false? ` · <span style="color:var(--gold)">가계부 연결 안 됨</span>`:''}</div>
             </div>
             <div style="text-align:right">
@@ -2963,6 +3016,16 @@ function viewFixed(){
             ${m}월 가계부를 ${num(tot)}원으로 맞추기</button>
           <div class="tiny muted" style="margin-top:6px">맞추면 그 뒤로는 고정비·대출을 고칠 때마다 따라옵니다.</div>
         </div>`; })()}
+      ${(()=>{ const ps = loanFixPairs(); if(!ps.length) return '';
+        return `<div class="note" style="margin-top:9px">💳 <b>대출과 짝이 맞는 고정비 ${ps.length}건</b>이
+          따로 적혀 있어요. 이어 두면 <b>월 납입액을 어느 쪽에서 고쳐도 같이 바뀌고</b>, 가계부에 두 번 세지 않습니다.
+          ${ps.map(p=>{ const same = (+p.fixed.amount||0) === (+p.loan.monthly||0);
+            return `<div style="margin-top:6px">· <b>${esc(p.fixed.name)}</b> ↔ 💳 <b>${esc(p.loan.name)}</b>
+              <span class="tiny muted">${same? `${num(p.loan.monthly)}원 · ${p.why}`
+                : `고정비 ${num(p.fixed.amount)}원 → 대출 ${num(p.loan.monthly)}원으로 맞춤 · ${p.why}`}</span></div>`; }).join('')}
+          <button class="btn sm block" style="margin-top:10px" data-act="loanFixLink">${ps.length}건 이어 주기</button>
+          <div class="tiny muted" style="margin-top:6px">금액이 다르면 <b>대출 탭 값</b>으로 맞춥니다 — 상환 일정이 거기 있어서요.</div>
+        </div>`; })()}
       ${autoDupItems().length? `<div class="note" style="margin-top:9px">⚠️ 고정비와 대출이 <b>${
         autoDupItems().map(id=>esc(itemById(id)?.name||'')).join(', ')}</b> 항목을 같이 보고 있어요.
         같은 돈을 두 번 셀 수 있으니 <b>한쪽만</b> 연결해 두세요.</div>`:''}
@@ -2980,13 +3043,14 @@ function viewFixed(){
         const proj = (+l.balance) && nowK > loanBaseKey(l);
         const bal = loanBalanceAt(l, nowK);
         return `<button class="line-item" data-act="editLoan" data-id="${l.id}">
-        <div class="grow"><div class="nm">${l.itemId && itemById(l.itemId)? '<span style="opacity:.55;font-size:11px">🔁</span> ':''}${esc(l.name)}
+        <div class="grow"><div class="nm">${(fixedOfLoan(l.id) || (l.itemId && itemById(l.itemId)))? '<span title="고정비·가계부와 이어짐" style="opacity:.55;font-size:11px">🔁</span> ':''}${esc(l.name)}
             ${/🚨/.test(l.memo||'')? '<span class="badge alert">우선상환</span>':''}
             ${!(+l.balance)? '<span class="badge check">잔액 미입력</span>':''}</div>
           <div class="sub">${[esc(l.bank||''), l.rate? `연 ${(l.rate*100).toFixed(2)}%`:'', esc(l.owner||''),
               l.day? `매달 ${l.day}일` : '<span style="color:var(--gold)">결제일 미입력</span>',
               (+l.balance) && !(l.assetRowId && state.assetRows.some(r=>r.id===l.assetRowId))
                 ? '<span style="color:var(--gold)">💎 자산 미연결</span>' : '',
+              fixedOfLoan(l.id)? `🔁 ${esc(fixedOfLoan(l.id).name)}와 이어짐` : '',
               l.memo? esc(l.memo.replace('🚨 ','')):''].filter(Boolean).join(' · ')}
             ${(+l.balance) && l.rate? `<br>이번 달 원금 <b>${num(principal)}</b> · 이자 <b>${num(interest)}</b>${loanInterestOnly(l,nowK)? ' · 이자만 내는 중':''}`:''}</div></div>
         <div style="text-align:right">
@@ -3709,6 +3773,13 @@ function openFixedForm(id){
       </select>
       <div class="tiny muted" style="margin-top:5px">연결해 두면 <b>금액을 고칠 때 가계부도 같이 바뀝니다.</b>
         그 달에 직접 적은 금액이 있으면 그쪽이 우선해요.</div></div>
+    ${(state.loans||[]).length? `<div class="field"><label>💳 대출 상환이면 그 대출</label>
+      <select id="fxLoan">
+        <option value="">— 대출 아님 —</option>
+        ${(state.loans||[]).map(l=>`<option value="${l.id}" ${f.loanId===l.id?'selected':''}>${esc(l.name)} · 월 ${num(l.monthly)}원</option>`).join('')}
+      </select>
+      <div class="tiny muted" style="margin-top:5px">이어 두면 <b>월 납입액을 어느 쪽에서 고쳐도 같이 바뀝니다.</b>
+        가계부에도 두 번 세지 않아요.</div></div>`:''}
     <div class="field"><label>메모</label><input id="fxMemo" value="${esc(f.memo||'')}" placeholder="예: 약정 재협상"></div>
     <button class="btn block" style="margin-top:12px" data-act="saveFixed" data-id="${f.id||''}">저장</button>
     ${f.id? `<button class="btn ghost block sm" style="margin-top:7px;color:var(--spend)" data-act="delFixed" data-id="${f.id}">삭제</button>`:''}
@@ -5426,13 +5497,32 @@ document.addEventListener('click', async (e)=>{
     const o = { cat:$('#fxCat').value, name:$('#fxName').value.trim(), amount:parseAmount($('#fxAmt').value)||0,
                 who:$('#fxWho').value, day:+$('#fxDay').value||0, status:$('#fxStatus').value,
                 save:parseAmount($('#fxSave').value)||0, memo:$('#fxMemo').value.trim(),
-                itemId:$('#fxItem').value };
+                itemId:$('#fxItem').value, loanId:$('#fxLoan')?.value || '' };
     if(!o.name){ toast('항목 이름을 넣어 주세요'); break; }
     const f = (state.fixed||[]).find(x=>x.id===id);
     if(f) Object.assign(f,o); else (state.fixed=state.fixed||[]).push({ id:uid(), ...o });
-    save(); closeModal(); render(); toast('저장했어요'); break;
+    /* 이어 둔 대출이면 월 납입액을 대출 쪽에도 같은 값으로 */
+    let moved = '';
+    if(o.loanId){
+      const l = (state.loans||[]).find(x=>x.id===o.loanId);
+      if(l && (+l.monthly||0) !== o.amount){ moved = l.name; syncLoanAmount(o.loanId, o.amount); }
+    }
+    save(); closeModal(); render();
+    toast(moved? `저장했어요 · 💳 ${moved}도 ${num(o.amount)}원으로` : '저장했어요'); break;
   }
   case 'delFixed': state.fixed = state.fixed.filter(f=>f.id!==id); save(); closeModal(); render(); break;
+  case 'loanFixLink': {
+    const ps = loanFixPairs(); let n = 0, a = 0;
+    ps.forEach(p=>{
+      p.fixed.loanId = p.loan.id;
+      /* 금액이 다르면 대출 쪽으로 맞춥니다 — 금리·잔액·상환 일정이 거기 있습니다 */
+      p.fixed.amount = +p.loan.monthly||0;
+      n++;
+      if(!p.loan.assetRowId){ const r = assetRowForLoan(p.loan); if(r){ p.loan.assetRowId = r.id; a++; } }
+    });
+    save(); render();
+    toast(`${n}건 이어 뒀어요` + (a? ` · 💎 자산 부채 ${a}건도 같이` : '')); break;
+  }
   case 'loanLinkAll': openLoanLinkAll(); break;
   case 'renameLoanItem': { const it = itemById(id); if(it){ it.name = '대출 상환(원금+이자)'; save(); openLoanLinkAll(); render(); toast('항목 이름을 바꿨어요'); } break; }
   case 'loanLinkRun': {
@@ -5463,9 +5553,18 @@ document.addEventListener('click', async (e)=>{
     }
     const l = (state.loans||[]).find(x=>x.id===id);
     if(l) Object.assign(l,o); else (state.loans=state.loans||[]).push({ id:uid(), kind:'', ...o });
-    save(); closeModal(); render(); toast('저장했어요'); break;
+    /* 이어 둔 고정비가 있으면 월 납입액을 그쪽에도 같은 값으로 */
+    const fx = id? fixedOfLoan(id) : null;
+    let moved = '';
+    if(fx && (+fx.amount||0) !== o.monthly){ moved = fx.name; fx.amount = o.monthly; }
+    save(); closeModal(); render();
+    toast(moved? `저장했어요 · 🔁 ${moved}도 ${num(o.monthly)}원으로` : '저장했어요'); break;
   }
-  case 'delLoan': state.loans = state.loans.filter(l=>l.id!==id); save(); closeModal(); render(); break;
+  case 'delLoan':
+    state.loans = state.loans.filter(l=>l.id!==id);
+    /* 없어진 대출을 가리키고 있으면 고정비가 영영 짝 없는 줄이 됩니다 */
+    (state.fixed||[]).forEach(f=>{ if(f.loanId===id) f.loanId=''; });
+    save(); closeModal(); render(); break;
 
   /* ---- 목표 · 절약 ---- */
   case 'saveGoal': {

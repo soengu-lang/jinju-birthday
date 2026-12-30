@@ -52,4 +52,7 @@ Gmail 커넥터로 메일을 직접 볼 수 있습니다. 명세서가 왔는지
 - 핵심 규칙: **직접 적은 값이 우선** — 자동 계산이 사람이 적은 숫자를 덮지 않습니다
 - Safari 에서 스크립트로 `input.value` 를 바꾸면 `change` 가 안 옵니다.
   금액 입력은 `input` 에서 저장하세요 (`saveStmt`·`saveCash`·`saveUse` 참고)
+- 같은 돈이 여러 탭에 있으면 **잇습니다** — 고정비↔가계부는 `fixed.itemId`,
+  고정비↔대출은 `fixed.loanId`, 대출↔자산부채는 `loan.assetRowId`,
+  가계부항목↔자산은 `state.itemAsset`. 이을 때는 `autoRawVal` 에서 두 번 세지 않는지 꼭 보기
 - 고치면 Playwright 로 실제로 돌려 보고 올립니다 — 숫자가 바뀌는 변경은 특히
