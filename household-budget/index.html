@@ -4457,6 +4457,41 @@ function drawStmtPreview(){
   const use = list.filter(r=>r.item && r.item!=='__skip__');
   const sum = use.filter(r=>r.type==='expense').reduce((a,r)=>a+r.amount,0);
   const inc = use.filter(r=>r.type==='income').reduce((a,r)=>a+r.amount,0);
+  /* 같은 가맹점이 여러 줄이면, 폰에서 드롭다운을 그 횟수만큼 열어야 합니다.
+     네이버파이낸셜 14건이면 14번. 묶어서 한 번에 고르게 합니다. */
+  const groups = (()=>{
+    const g = {};
+    list.forEach((r,i)=>{ if(r.item === '__skip__' || !r.memo) return;
+      const k = payeeKey(r.memo);
+      (g[k] = g[k] || { name:r.memo, idx:[], items:new Set() }).idx.push(i);
+      g[k].items.add(r.item || '');
+      if(r.memo.length < g[k].name.length) g[k].name = r.memo;   /* 짧은 이름이 읽기 좋습니다 */
+    });
+    /* 아직 안 고른 줄이 많은 묶음부터. 다 골라 둔 묶음은 아래로 — 손볼 것이 위에 와야 합니다. */
+    const todo = v => v.idx.filter(i=>!list[i].item).length;
+    return Object.entries(g).filter(([,v])=>v.idx.length >= 2)
+      .sort((a,b)=> todo(b[1]) - todo(a[1]) || b[1].idx.length - a[1].idx.length);
+  })();
+  /* 묶음이 많으면 거래 목록이 한참 아래로 밀립니다. 상자 안에서만 굴러가게 합니다. */
+  const groupBox = groups.length? `
+    <div class="card" style="margin-top:10px;max-height:300px;overflow-y:auto">
+      <div class="sec-head"><div class="t">같은 가맹점 한꺼번에</div>
+        <div class="tiny muted">${groups.length}곳 · ${groups.reduce((a,[,v])=>a+v.idx.length,0)}건</div></div>
+      ${groups.map(([k,v])=>{
+        const one = v.items.size === 1 ? [...v.items][0] : '';
+        const todo = v.idx.filter(i=>!list[i].item).length;
+        return `<div class="bline"><div class="row" style="gap:8px">
+          <div class="grow" style="min-width:0">
+            <div class="n" style="font-size:12.5px">${esc(v.name)}</div>
+            <div class="tiny muted">${v.idx.length}건${todo? ` · <b style="color:var(--gold)">${todo}건 안 골랐어요</b>`:''}</div>
+          </div></div>
+          <div style="margin-top:6px"><select data-stmt-group="${esc(k)}">
+            <option value="" ${one===''?'selected':''}>— 하나씩 고르기 —</option>
+            <option value="__skip__" ${one==='__skip__'?'selected':''}>— ${v.idx.length}건 모두 넣지 않음 —</option>
+            ${SECTIONS.map(sec=>`<optgroup label="${esc(sec.label)}">${itemsOf(sec.key).map(it=>
+              `<option value="${it.id}" ${one===it.id?'selected':''}>${v.idx.length}건 모두 ${esc(it.name)}</option>`).join('')}</optgroup>`).join('')}
+          </select></div></div>`; }).join('')}
+    </div>`:'';
   const opts = (r,i) => `<select data-stmt-item="${i}">
       <option value="__skip__" ${r.item==='__skip__'?'selected':''}>— 넣지 않음 —</option>
       ${SECTIONS.map(sec=>`<optgroup label="${esc(sec.label)}">${itemsOf(sec.key).map(it=>
@@ -4471,6 +4506,7 @@ function drawStmtPreview(){
     ${(()=>{ const n = list.filter(r=>r.fixTwin).length; return n? `<div class="note" style="margin-top:9px">
       🔁 <b>${n}건이 고정비·대출과 겹칩니다.</b> 고정비는 자동으로 세고 있어서, 그대로 넣으면
       <b>같은 돈이 두 번</b> 들어갑니다 — 빼 뒀어요. 고정비에 없는 돈이면 항목을 골라 넣으세요.</div>`:''; })()}
+    ${groupBox}
     <div class="card" style="margin-top:10px;max-height:340px;overflow-y:auto">
       ${list.length? list.map((r,i)=>`<div class="bline">
         <div class="t">
@@ -5174,8 +5210,12 @@ document.addEventListener('click', async (e)=>{
   case 'qaSave': {
     const amt = parseAmount($('#qaAmt').value)||0, itemId = $('#qaItem').value;
     if(!amt){ toast('금액을 넣어 주세요'); break; }
+    const qMemo = $('#qaMemo').value.trim();
     state.entries.push({ id:uid(), itemId, date:$('#qaDate').value||iso(today()),
-                         amount:amt, memo:$('#qaMemo').value.trim(), pay: $('#qaPay')?.value || '' });
+                         amount:amt, memo:qMemo, pay: $('#qaPay')?.value || '' });
+    /* 명세서로 넣을 때만 배우고 손으로 적은 건 안 배우면, 현금·이체를 아무리 적어도
+       앱이 똑똑해지지 않습니다. 여기서도 가게 이름을 기억해 둡니다. */
+    if(qMemo) (state.payeeMap = state.payeeMap||{})[payeeKey(qMemo)] = itemId;
     save(); closeModal(); render(); toast(`${num(amt)}원 기록했어요`); break;
   }
 
@@ -5608,6 +5648,15 @@ document.addEventListener('change', e=>{
   if(t.dataset.stmtItem !== undefined){
     const r = (stmtDraft||[])[+t.dataset.stmtItem];
     if(r){ r.item = t.value; drawStmtPreview(); }
+    return;
+  }
+  /* 📋 같은 가맹점 한꺼번에 */
+  if(t.dataset.stmtGroup !== undefined){
+    const k = t.dataset.stmtGroup, v = t.value;
+    if(v !== '') (stmtDraft||[]).forEach(r=>{
+      if(r.item !== '__skip__' && r.memo && payeeKey(r.memo) === k) r.item = v;
+    });
+    drawStmtPreview();
     return;
   }
   /* 💳 명세서 금액 · 결제수단 지정 */
