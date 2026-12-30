@@ -1667,7 +1667,7 @@ const INV_CATS = [
 ];
 const invCat = k => INV_CATS.find(c=>c.k===k) || INV_CATS[7];
 /* divItem 은 일부러 넣지 않습니다 — 키가 있으면 '직접 고른 적 있음'으로 봅니다 */
-function blankInv(){ return { enabled:false, asked:false, mode:'local', room:'', rows:[], divs:{}, months:{}, map:{}, autoFill:false, at:0, error:'' }; }
+function blankInv(){ return { enabled:false, asked:false, mode:'local', room:'', rows:[], divs:{}, months:{}, map:{}, autoFill:false, autoNow:false, auto:{}, at:0, error:'' }; }
 /* 배당을 받을 수입 항목 — 직접 고른 적이 있으면 그대로, 없으면 이름으로 찾습니다 */
 function invDivItem(){
   const V = state.inv || {};
@@ -1736,9 +1736,42 @@ async function refreshInvest(){
     V.rows = led.rows || []; V.divs = led.divs || {}; V.months = led.months || {};
     V.at = led.at || Date.now(); V.error = '';
     if(V.autoFill) invMonthFill(false);          /* 켜 두셨으면 빈 달을 저절로 */
+    if(V.autoNow) invAutoNow(false);             /* 이번 달 평가액도 저절로 */
   }catch(e){ V.error = e.message; }
   writeLocal();
   if(JSON.stringify(V.rows||[]) !== before) render();
+}
+/* ============================================================
+   🔄 이번 달 평가액을 저절로 — 두 앱을 따로 손보지 않게
+   ------------------------------------------------------------
+   주식·코인·예적금 평가액은 자산 앱이 원본입니다. 그런데 여태 '반영' 을
+   눌러야만 넘어와서, 두 앱을 둘 다 손봐야 했습니다.
+
+   그렇다고 덮어쓰기만 하면 직접 적어 둔 값이 날아갑니다. 그래서 우리가 적은
+   값을 자국(inv.auto)으로 남겨 둡니다.
+     · 빈 칸        → 적습니다
+     · 우리가 적은 값 → 새 값으로 고칩니다 (자산 앱이 원본이니까)
+     · 그 밖의 값    → 손대지 않습니다. 사람이 고친 값이라서요
+   ============================================================ */
+function invAutoNow(dry){
+  const V = state.inv; if(!V) return { put:0, kept:[] };
+  V.auto = V.auto || {};
+  const key = mk(nowMonthIdx());
+  let put = 0; const kept = [];
+  invPlan().forEach(p=>{
+    if(!p.ok) return;
+    const k = `${p.rowId}|${key}`, want = Math.round(p.sum);
+    const cur = assetRaw(p.rowId, key);
+    const mine = V.auto[k];
+    if(cur !== undefined && Math.round(cur) !== Math.round(mine ?? NaN)){
+      if(Math.round(cur) !== want) kept.push({ name:p.name, cur:Math.round(cur), want });
+      return;                                   /* 직접 적은 값이 우선 */
+    }
+    if(Math.round(cur ?? NaN) === want) return; /* 이미 같음 */
+    if(!dry){ state.assetCells[k] = want; V.auto[k] = want; }
+    put++;
+  });
+  return { put, kept };
 }
 /* 자산 앱 한 줄 → 가계부 자산 항목 id 정하기 */
 const invSig = r => `${r.owner}|${r.cat}|${r.name}`;
@@ -2070,6 +2103,8 @@ function invCard(key){
     <div class="sec-foot" style="padding:10px 12px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
       ${diffs.length? `<button class="chip" data-act="invApplyAll" data-key="${esc(key)}">${assetKeyLabel(key)}에 모두 반영 (${diffs.length})</button>`
                     : `<span class="tiny muted">${plan.length? '모두 반영되어 있어요' : '반영할 금액이 없어요'}</span>`}
+      <button class="chip ${V.autoNow?'':'line'}" data-act="invAutoNow">
+        ${V.autoNow?'✓ ':''}이번 달도 저절로</button>
       ${plan.some(p=>!p.ok)? `<button class="chip" data-act="invMakeRows" data-key="${esc(key)}">＋ 못 찾은 ${
         plan.filter(p=>!p.ok).reduce((a,p)=>a+p.from.length,0)}건 줄 만들어 가져오기</button>`:''}
       <button class="chip line" data-act="invRefresh">${V.mode==='paste'?'📋 다시 붙여넣기':'🔄 다시 읽기'}</button>
@@ -2077,6 +2112,17 @@ function invCard(key){
       <span class="tiny muted">자산 앱 기준 ${V.at? new Date(V.at).toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}) : '-'}</span>
       ${ageD >= 3? `<span class="tiny" style="color:var(--gold);font-weight:800">· ${ageD}일 전 기준이에요</span>`:''}
     </div>
+    ${V.autoNow? (()=>{ const a = invAutoNow(true);
+      return `<div class="pad" style="padding-top:0"><div class="box">
+        <div style="font-size:12.5px;font-weight:800;color:var(--navy)">🔄 이번 달 평가액을 저절로 맞추고 있어요</div>
+        <div class="tiny muted" style="margin-top:4px;line-height:1.7">
+          자산 앱을 읽을 때마다 이번 달 칸을 새 금액으로 고칩니다.
+          <b>직접 적으신 칸은 건드리지 않아요.</b></div>
+        ${a.kept.length? `<div class="tiny" style="margin-top:6px;color:var(--gold);line-height:1.7">
+          직접 적으셔서 그대로 둔 칸 ${a.kept.length}개 —
+          ${a.kept.slice(0,3).map(x=>`<b>${esc(x.name)}</b> ${num(x.cur)}(자산 앱 ${num(x.want)})`).join(' · ')}
+          ${a.kept.length>3? ' 외':''}</div>`:''}
+      </div></div>`; })() : ''}
     <div class="pad tiny muted" style="padding-top:0;line-height:1.7">
       부동산에 딸린 대출은 여기 금액에서 빼지 않았습니다 — 자산 앱의
       <b>💳 대출·부채</b> 로 담으면 이 목록에 부채 칸으로 따로 나옵니다.
@@ -5552,6 +5598,18 @@ document.addEventListener('click', async (e)=>{
     toast(made? `${made}개 줄을 만들고 ${assetKeyLabel(key)} 금액까지 넣었어요` : '가져올 금액이 없어요');
     break;
   }
+  case 'invAutoNow': {
+    const V = state.inv || (state.inv = blankInv());
+    V.autoNow = !V.autoNow;
+    if(V.autoNow){
+      undoPush('이번 달 평가액 자동 반영 켜기');
+      const r = invAutoNow(false);
+      save(); render();
+      toast(`이제 저절로 맞춥니다${r.put? ` · ${r.put}개 칸을 고쳤어요`:''}`
+            + (r.kept.length? ` · 직접 적은 ${r.kept.length}개는 그대로` : ''));
+    } else { save(); render(); toast('자동 맞추기를 껐어요'); }
+    break;
+  }
   case 'invApplyAll': {
     undoPush('자산 앱 금액으로 모두 반영');
     const key = b.dataset.key || ui.aKey;
@@ -5560,7 +5618,10 @@ document.addEventListener('click', async (e)=>{
       if(!p.ok) return;
       const cur = assetRaw(p.rowId, key);
       if(cur !== undefined && Math.round(cur) === Math.round(p.sum)) return;
-      state.assetCells[`${p.rowId}|${key}`] = Math.round(p.sum); n++;
+      state.assetCells[`${p.rowId}|${key}`] = Math.round(p.sum);
+      /* 자국을 남겨 둬야 '이번 달도 저절로' 가 이 칸을 제 것으로 알아보고 이어 고칩니다 */
+      if(key === mk(nowMonthIdx())){ const V = state.inv; if(V){ V.auto = V.auto||{}; V.auto[`${p.rowId}|${key}`] = Math.round(p.sum); } }
+      n++;
     });
     save(); render(); toast(n? `${n}개 항목을 자산 앱 금액으로 맞췄어요` : '바꿀 게 없었어요');
     break;
