@@ -1381,6 +1381,49 @@ function loanFixPairs(){
   });
   return out;
 }
+/* ---------- 🧹 없어진 대출 정리 ----------
+   다 갚았거나 애초에 없는 대출은 세 군데에 흔적을 남깁니다 — 대출 줄, 이어 둔 고정비 줄,
+   자산 탭 부채 줄과 그 줄에 적힌 값. 폰에서 하나씩 지우면 열 번 넘게 눌러야 하고,
+   한 군데를 빠뜨리면 순자산이 계속 틀립니다. 골라서 한 번에 지웁니다.
+   ⚠️ 가계부에 적힌 지난달 상환액은 건드리지 않습니다 — 그건 실제로 나간 돈의 기록입니다. */
+function loanCleanupList(){
+  const out = [], seen = new Set();
+  (state.loans||[]).forEach(l=>{
+    const f = fixedOfLoan(l.id);
+    const r = state.assetRows.find(x=>x.id===l.assetRowId && x.owner==='부채');
+    if(r) seen.add(r.id);
+    out.push({ key:'L'+l.id, name:l.name, loan:l, fixed:f, row:r,
+      what:[`💳 대출 월 ${num(l.monthly)}원`, f? `🔁 고정비 ${esc(f.name)}`:'',
+            r? `💎 부채 ${esc(r.name)} ${num(assetCarry(r.id, mk(nowMonthIdx())).v)}원`:''].filter(Boolean) });
+  });
+  ownerRows('부채').forEach(r=>{
+    if(seen.has(r.id)) return;
+    out.push({ key:'R'+r.id, name:r.name, loan:null, fixed:null, row:r,
+      what:[`💎 부채 ${num(assetCarry(r.id, mk(nowMonthIdx())).v)}원 · 이어진 대출 없음`] });
+  });
+  return out;
+}
+function openLoanCleanup(){
+  const list = loanCleanupList();
+  if(!list.length){ toast('정리할 대출이 없어요'); return; }
+  openModal(`<div class="modal">
+    <div class="mhead"><h3>🧹 없어진 대출 정리</h3><button class="x" data-act="close">✕</button></div>
+    <div class="tiny muted" style="line-height:1.7">다 갚았거나 애초에 없는 대출을 고르면
+      <b>대출 줄 · 이어 둔 고정비 · 자산 부채 줄과 그 값</b>을 한꺼번에 지웁니다.<br>
+      <b>가계부에 적힌 지난달 상환액은 그대로 둡니다</b> — 그건 실제로 나간 돈이라서요.</div>
+    <div class="card" style="margin-top:10px;max-height:320px;overflow-y:auto">
+      ${list.map(x=>`<label class="bline" style="display:flex;gap:9px;align-items:flex-start;cursor:pointer">
+        <input type="checkbox" data-clean="${x.key}" style="margin-top:3px;flex:none;width:18px;height:18px">
+        <div class="grow" style="min-width:0">
+          <div class="n" style="font-size:13px">${esc(x.name)}</div>
+          <div class="tiny muted" style="line-height:1.6">${x.what.join('<br>')}</div>
+        </div></label>`).join('')}
+    </div>
+    <div id="cleanSum" class="tiny muted" style="margin-top:8px">지울 것을 골라 주세요</div>
+    <button class="btn block" style="margin-top:10px;background:var(--spend)" data-act="loanCleanRun">고른 것 지우기</button>
+    <div class="tiny muted" style="margin-top:7px">잘못 지워도 <b>설정 → ↩️ 되돌리기</b>로 되살릴 수 있어요.</div>
+  </div>`);
+}
 const loanBalanceNow = () => (state.loans||[]).reduce((s,l)=>s+loanBalanceAt(l, mk(nowMonthIdx())), 0);
 const loansNoBalance = () => (state.loans||[]).filter(l=>!(+l.balance)).length;
 const loanOfAssetRow = rowId => (state.loans||[]).find(l=>l.assetRowId===rowId);
@@ -3057,6 +3100,9 @@ function viewFixed(){
           <div class="val">${(+l.balance)? bigWon(bal) : '—'}</div>
           <div class="tiny muted">${(+l.balance)? (proj? `${+loanBaseKey(l).slice(5)}월 기준 예상 · ` : `${+loanBaseKey(l).slice(5)}월 기준 · `) : ''}월 ${num(l.monthly)}원</div></div></button>`;
       }).join('') : `<div class="empty">등록된 대출이 없어요</div>`}
+      ${(loans.length || ownerRows('부채').length)? `<div class="sec-foot" style="border-top:none;padding-bottom:0">
+        <span class="tiny muted">다 갚았거나 없는 대출이 있나요?</span>
+        <button class="chip line" data-act="loanClean">🧹 정리</button></div>`:''}
       ${loans.length? `<div class="sec-foot"><span>잔액 합계${noBal? ` <span style="color:var(--gold)">(미입력 ${noBal}건 제외)</span>`:''}</span>
         <b>${bigWon(loanBalanceNow())}원</b></div>
       <div class="sec-foot" style="border-top:none;padding-top:0"><span>${m}월 상환 ${num(loanMonthly())}원</span>
@@ -5511,6 +5557,28 @@ document.addEventListener('click', async (e)=>{
     toast(moved? `저장했어요 · 💳 ${moved}도 ${num(o.amount)}원으로` : '저장했어요'); break;
   }
   case 'delFixed': state.fixed = state.fixed.filter(f=>f.id!==id); save(); closeModal(); render(); break;
+  case 'loanClean': openLoanCleanup(); break;
+  case 'loanCleanRun': {
+    const picked = $$('[data-clean]').filter(c=>c.checked).map(c=>c.dataset.clean);
+    if(!picked.length){ toast('지울 것을 골라 주세요'); break; }
+    const list = loanCleanupList().filter(x=>picked.includes(x.key));
+    undoPush(`대출 ${list.length}건 정리`);
+    let nl=0, nf=0, nr=0;
+    list.forEach(x=>{
+      if(x.loan){ state.loans = state.loans.filter(l=>l.id!==x.loan.id); nl++; }
+      if(x.fixed){ state.fixed = state.fixed.filter(f=>f.id!==x.fixed.id); nf++; }
+      if(x.row){
+        state.assetRows = state.assetRows.filter(r=>r.id!==x.row.id);
+        Object.keys(state.assetCells).forEach(k=>{ if(k.startsWith(x.row.id+'|')) delete state.assetCells[k]; });
+        nr++;
+      }
+    });
+    /* 없어진 대출을 가리키던 고정비가 남아 있으면 풀어 줍니다 */
+    const live = new Set((state.loans||[]).map(l=>l.id));
+    (state.fixed||[]).forEach(f=>{ if(f.loanId && !live.has(f.loanId)) f.loanId=''; });
+    save(); closeModal(); render();
+    toast(`지웠어요 — 💳 ${nl}건 · 🔁 ${nf}건 · 💎 ${nr}건 · 되돌리기 가능`); break;
+  }
   case 'loanFixLink': {
     const ps = loanFixPairs(); let n = 0, a = 0;
     ps.forEach(p=>{
@@ -5750,6 +5818,17 @@ document.addEventListener('change', e=>{
     return;
   }
   /* 📋 같은 가맹점 한꺼번에 */
+  if(t.dataset.clean !== undefined){
+    const picked = $$('[data-clean]').filter(c=>c.checked).map(c=>c.dataset.clean);
+    const list = loanCleanupList().filter(x=>picked.includes(x.key));
+    const mon = list.reduce((a,x)=>a+(x.loan? +x.loan.monthly||0:0),0);
+    const bal = list.reduce((a,x)=>a+(x.row? assetCarry(x.row.id, mk(nowMonthIdx())).v:0),0);
+    const el = $('#cleanSum');
+    if(el) el.innerHTML = list.length
+      ? `<b>${list.length}건</b> 지웁니다 — 월 고정비 <b>${num(mon)}원</b> 줄고, 부채 <b>${num(bal)}원</b>이 없어져요`
+      : '지울 것을 골라 주세요';
+    return;
+  }
   if(t.dataset.stmtGroup !== undefined){
     const k = t.dataset.stmtGroup, v = t.value;
     if(v !== '') (stmtDraft||[]).forEach(r=>{
