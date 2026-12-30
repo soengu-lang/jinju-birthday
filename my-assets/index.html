@@ -2351,8 +2351,8 @@ function tidyOcr(t){
     .replace(/\u00a0/g, ' ')
     .split(/\r?\n/).map(l=>l.trim()).filter(Boolean).join('\n');
 }
-async function ocrIntoPaste(file){
-  const box = $('#pasteBox'), msg = $('#ocrMsg');
+async function ocrIntoBox(file, boxSel, msgSel, countFn){
+  const box = $(boxSel), msg = $(msgSel);
   const say = t => { if(msg) msg.innerHTML = t; };
   try{
     say('<span class="spin">↻</span> 사진 준비 중…');
@@ -2362,10 +2362,15 @@ async function ocrIntoPaste(file){
     const txt = tidyOcr(raw);
     if(!txt){ say('글자를 못 찾았어요 — 더 크게 잘라서 다시 찍어 보세요'); return; }
     if(box) box.value = (box.value.trim() ? box.value.trim()+'\n' : '') + txt;
-    const n = parsePaste(txt).rows.length;
-    say(n ? `읽었어요 — <b>${n}개 종목</b>을 찾았습니다. 아래 <b>읽어 보기</b> 를 누르세요.`
-          : '글자는 읽었는데 종목을 못 찾았어요 — 아래 칸에서 직접 고쳐 주세요.');
+    say(countFn(txt));
   }catch(e){ say('못 읽었어요 — ' + esc(e.message||'다시 해 보세요')); }
+}
+async function ocrIntoPaste(file){
+  return ocrIntoBox(file, '#pasteBox', '#ocrMsg', txt=>{
+    const n = parsePaste(txt).rows.length;
+    return n ? `읽었어요 — <b>${n}개 종목</b>을 찾았습니다. 아래 <b>읽어 보기</b> 를 누르세요.`
+             : '글자는 읽었는데 종목을 못 찾았어요 — 아래 칸에서 직접 고쳐 주세요.';
+  });
 }
 
 /* ============================================================
@@ -3198,6 +3203,7 @@ function viewFlow(){
         </div></details>`; })()}
 
       <button class="btn block mt" data-act="divAdd">＋ 배당 받은 것 기록하기</button>
+      <button class="btn ghost block mt" data-act="divPasteOpen">📋 문자·캡처로 담기</button>
 
       ${groups.length? `<div style="margin-top:12px">
         <div class="between" style="margin-bottom:6px">
@@ -4154,6 +4160,239 @@ function openGroupModal(ids){
 }
 
 /* 💰 배당 받은 것 적기 */
+/* ============================================================
+   💰 배당 문자·캡처로 담기
+   ------------------------------------------------------------
+   증권사 '권리 입금 안내' 문자를 그대로 붙여넣거나 그 화면을 캡처하면
+   종목 · 날짜 · 실제 입금액(세후)을 찾아 배당 기록으로 담습니다.
+
+   금액은 '세후금액' 이 적혀 있으면 그것을 씁니다.
+   없으면 세전에서 소득세·지방소득세를 빼고, 세금도 없으면 세전을 쓰되
+   그 줄에 '세전입니다' 라고 적어 둡니다 — 배당 합계가 통째로 틀어지는 걸
+   막기 위해, 어느 숫자를 집었는지 늘 보여 주고 고칠 수 있게 했습니다.
+   ------------------------------------------------------------ */
+let divpRows = [];
+
+/* 적힌 이름표(라벨)로 가릅니다 — 지방소득세가 소득세보다 먼저여야 합니다 */
+const DV_KEYS = [
+  ['name',  /^(?:종목명?|종목이름|상품명|종목코드명)$/],
+  ['net',   /^(?:세후금액|세후지급액|세후입금액|실지급액|실수령액|실수령금액|실입금액|차감후금액|입금액|지급액|수령액)$/],
+  ['gross', /^(?:배정금액\(?세전\)?|배당금액\(?세전\)?|배당금\(?세전\)?|세전금액|세전배당금|지급총액|배당금액|배정금액)$/],
+  ['ltax',  /^(?:지방소득세|주민세|지방세)$/],
+  ['tax',   /^(?:소득세|배당소득세|세금|원천징수세액|원천징수)$/],
+  ['qty',   /^(?:기준일잔고수량|잔고수량|보유수량|수량|주식수)$/],
+  ['per',   /^(?:주당배정금|주당배당금|주당배당액|주당금액|주당)$/],
+  ['date',  /^(?:입금일|지급일|결제일|지급예정일|배당지급일|기준일|배당기준일)$/],
+  ['acct',  /^(?:계좌번호|계좌)$/],
+];
+const DV_NEW = /권리\s*입금|배당금?\s*입금|입금\s*안내|배당\s*안내|배당금\s*지급/;
+/* 2026.11.03 · 2026-11-03 · 26/11/03 · 2026년 11월 3일 */
+function divDate(t){
+  const s1 = String(t||'');
+  let m = s1.match(/(20\d{2}|\d{2})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})/);
+  if(!m) return '';
+  let y = +m[1]; if(y < 100) y += 2000;
+  const mo = +m[2], d = +m[3];
+  if(mo < 1 || mo > 12 || d < 1 || d > 31) return '';
+  return `${y}-${String(mo).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
+}
+/* 적힌 이름으로 내 종목을 찾습니다 — 코드가 가장 믿을 만합니다 */
+function matchDivName(txt){
+  const t = String(txt||'').trim();
+  if(!t) return null;
+  const hs = activeHoldings().filter(h=>h.cat!=='debt');
+  const code6 = t.match(/(?:^|\D)(\d{6})(?:\D|$)/);
+  if(code6){
+    const h = hs.find(x=>x.code === code6[1]);
+    if(h) return { cat:h.cat, code:h.code, name:h.name, sure:true, mine:true };
+  }
+  const n = norm(t);
+  let h = hs.find(x=>x.code && norm(x.name) === n);
+  if(!h) h = hs.find(x=>x.code && norm(x.name).length >= 3
+                       && (n.includes(norm(x.name)) || norm(x.name).includes(n)));
+  if(h) return { cat:h.cat, code:h.code, name:h.name, sure:true, mine:true };
+  const sym = findSym(t) || findSym(t.replace(/^[A-Za-z](?=\d{6})/,''));
+  if(sym) return { cat:sym.cat, code:sym.code, name: sym.name!==sym.code ? sym.name : t, sure:true };
+  const rec = recoverName(t);
+  if(rec) return { cat:rec.cat, code:rec.code, name:rec.name, sure:rec.sure };
+  return null;
+}
+/* 한 줄에서 금액으로 볼 만한 숫자와, 그게 얼마나 믿을 만한지
+     2 — '세후금액 287,640원' 처럼 무슨 돈인지 적혀 있는 줄
+     1 — 원·$ 이 붙었거나 자리수 쉼표가 있는 숫자
+     0 — 그냥 숫자 (KODEX 미국나스닥100 의 100 같은 것)
+   날짜·수량·퍼센트는 금액으로 보지 않습니다. */
+const DV_MONEY_WORD = /세후|실지급|실수령|실입금|입금액|지급액|수령액|배당금|분배금|배정금액/;
+function divAmountIn(t){
+  const line = String(t||'').replace(/(20\d{2}|\d{2})\s*[-./년]\s*\d{1,2}\s*[-./월]\s*\d{1,2}\s*일?/g,' ');
+  let v = NaN, rank = -1;
+  const re = /([0-9][0-9,]*(?:\.[0-9]+)?)\s*(원|주|%|％|배|년|개월)?/g;
+  let m;
+  while((m = re.exec(line))){
+    const unit = m[2] || '', n = parseAmount(m[1]);
+    if(!isFinite(n) || n <= 0) continue;
+    if(unit && unit !== '원') continue;                       /* 17주 · 3% 는 금액이 아닙니다 */
+    const strong = unit === '원' || /[$]/.test(line) || m[1].includes(',');
+    const r = DV_MONEY_WORD.test(line) && strong ? 2 : strong ? 1 : 0;
+    if(r > rank){ rank = r; v = n; }
+  }
+  return { v, rank };
+}
+/* 이름표(종목명 :)가 하나도 없는 글 — 캡처한 목록 화면이 이렇습니다.
+   '아는 종목 이름'이 나온 줄을 한 건의 시작으로 보고, 그 언저리의 날짜와 금액을 묶습니다. */
+function parseDivLoose(lines){
+  const out = [];
+  let cur = null;
+  const push = () => { if(cur && isFinite(cur.net) && cur.net > 0) out.push(cur); cur = null; };
+  lines.forEach(ln=>{
+    /* 이름만 남깁니다 — 날짜·금액·수량은 지우되, 이름에 붙은 숫자(Nasdaq100·S&P500)는 남겨 둡니다 */
+    const nameTxt = ln
+      .replace(/(20\d{2}|\d{2})\s*[-./년]\s*\d{1,2}\s*[-./월]\s*\d{1,2}\s*일?/g,' ')
+      .replace(/[0-9][0-9,]*(?:\.[0-9]+)?\s*(?:원|주|%|％)/g,' ')
+      .replace(/(?:^|\s)[0-9][0-9,]*(?:\.[0-9]+)?(?=\s|$)/g,' ')
+      .replace(/[\[\]()|·_:]/g,' ').replace(/\s+/g,' ').trim();
+    const nm = nameTxt.length >= 3 ? matchDivName(nameTxt) : null;
+    if(nm){ push();
+      cur = { nameRaw:nameTxt, ccy:/[$]|USD|달러/.test(ln)?'USD':'KRW', net:NaN, netRank:-1,
+              gross:NaN, tax:0, ltax:0, qty:NaN, per:NaN, date:'', use:true, raw:[], loose:true }; }
+    if(!cur) return;
+    cur.raw.push(ln);
+    const d = divDate(ln);
+    if(d && !cur.date) cur.date = d;
+    const a = divAmountIn(ln);
+    /* 종목 이름이 적힌 줄의 맨숫자는 이름의 일부일 때가 많아 받지 않습니다 */
+    const least = nm ? 1 : 0;
+    if(isFinite(a.v) && a.rank >= least && a.rank > cur.netRank){ cur.net = a.v; cur.netRank = a.rank; }
+  });
+  push();
+  return out;
+}
+function parseDivPaste(raw){
+  const lines = String(raw||'').replace(/\u00a0/g,' ').split(/\r?\n/)
+    .map(l=>l.replace(/^[\s\-■□*·•▶]+/,'').trim()).filter(Boolean);
+  const out = [], unknown = [];
+  let cur = null;
+  const blank = () => ({ nameRaw:'', ccy:'KRW', net:NaN, gross:NaN, tax:0, ltax:0,
+                         qty:NaN, per:NaN, date:'', use:true, raw:[] });
+  const flush = () => {
+    if(cur && (cur.nameRaw || isFinite(cur.net) || isFinite(cur.gross))) out.push(cur);
+    cur = null;
+  };
+  lines.forEach(ln=>{
+    if(DV_NEW.test(ln)){ flush(); cur = blank(); }
+    const kv = ln.match(/^(.{1,20}?)\s*[:：]\s*(.+)$/);
+    if(!kv){ if(cur) cur.raw.push(ln); else unknown.push(ln); return; }
+    const lab = kv[1].replace(/[\s.]/g,''), val = kv[2].trim();
+    const hit = DV_KEYS.find(([,re])=>re.test(lab));
+    if(!hit){ if(cur) cur.raw.push(ln); else unknown.push(ln); return; }
+    const key = hit[0];
+    if(!cur) cur = blank();
+    if(key === 'name' && cur.nameRaw){ flush(); cur = blank(); }   /* 다음 종목이 시작됩니다 */
+    cur.raw.push(ln);
+    if(key === 'name'){ cur.nameRaw = val; return; }
+    if(key === 'acct'){ cur.acct = val; return; }
+    if(key === 'date'){ const d = divDate(val); if(d && !cur.date) cur.date = d; return; }
+    if(/\$|USD|달러|미화/.test(val)) cur.ccy = 'USD';
+    const v = parseAmount(val.replace(/[$]/g,''));
+    if(!isFinite(v)) return;
+    if(key === 'qty') cur.qty = v;
+    else if(key === 'per') cur.per = v;
+    else if(key === 'net') cur.net = v;
+    else if(key === 'gross'){ if(!isFinite(cur.gross)) cur.gross = v; }
+    else if(key === 'tax') cur.tax = v;
+    else if(key === 'ltax') cur.ltax = v;
+  });
+  flush();
+  if(!out.length) out.push(...parseDivLoose(lines));
+  /* 아무 데도 날짜가 없으면 글 전체에서 한 번 더 찾아보고, 그래도 없으면 오늘 */
+  const anyDate = divDate(raw);
+  const today = iso(new Date());
+  out.forEach(r=>{
+    if(!r.date){ r.date = anyDate || today; r.guessDate = true; }   /* 날짜가 안 적힌 문자가 많습니다 */
+    if(isFinite(r.net)){ r.amount = r.net; r.how = r.loose ? '캡처에서 읽은 금액' : '세후금액'; }
+    else if(isFinite(r.gross) && (r.tax > 0 || r.ltax > 0)){
+      r.amount = r.gross - r.tax - r.ltax; r.how = '세전 − 세금';
+    }
+    else if(isFinite(r.gross)){ r.amount = r.gross; r.how = '세전'; r.gross1 = true; }
+    else r.amount = NaN;
+    if(r.ccy === 'USD') r.amount = Math.round(r.amount*100)/100;
+    else r.amount = Math.round(r.amount);
+    const m = matchDivName(r.nameRaw);
+    if(m){ r.cat = m.cat; r.code = m.code; r.name = m.name; r.sure = m.sure; r.mine = !!m.mine; }
+    else { r.cat = ''; r.code = ''; r.name = r.nameRaw || '배당'; r.sure = false; }
+    r.memo = [ isFinite(r.qty)? `${qtyS(r.qty,'kr')}주` : '',
+               isFinite(r.per)? `주당 ${won(r.per)}` : '' ].filter(Boolean).join(' · ');
+    if(!(r.amount > 0)) r.use = false;
+  });
+  return { rows: out, unknown };
+}
+/* 이미 적어 둔 배당인지 — 같은 종목 · 같은 날 · 같은 금액 */
+function divDupOf(r){
+  return (state.divs||[]).find(d=>
+    String(d.date) === String(r.date)
+    && (r.code ? (d.code === r.code) : (norm(d.name) === norm(r.name)))
+    && Math.abs(divKrw(d) - (r.ccy==='USD' ? r.amount * (+state.fx?.v||0) : r.amount)) < 1);
+}
+function openDivPasteForm(){
+  openModal(`
+    <div class="mhead"><h3>📋 배당 문자·캡처로 담기</h3><button class="x" data-act="close">✕</button></div>
+    <div class="tiny muted" style="margin:-6px 0 10px;line-height:1.7">
+      증권사에서 온 <b>권리 입금 안내 문자</b>를 그대로 붙여넣으세요. 여러 통을 한꺼번에 넣어도 됩니다.
+      <b>세후금액</b>(실제 들어온 돈)을 찾아 담고, 담기 전에 어떤 숫자를 집었는지 보여 드립니다.
+    </div>
+    <button class="btn ghost block" data-act="divOcrPick">📷 캡처에서 읽기</button>
+    <div class="tiny muted" id="dvpMsg" style="margin:6px 2px 10px;line-height:1.7">
+      문자 대신 <b>배당 내역 화면을 캡처</b>해서 넣어도 됩니다.
+      사진은 <b>이 폰 안에서만</b> 처리되고 어디로도 보내지 않습니다.
+    </div>
+    <div class="f"><textarea id="dvpBox" style="min-height:170px"
+      placeholder="예)&#10;[미래에셋증권] 권리 입금 안내&#10;- 종목명 : A000660 에스케이하이닉스보통주&#10;- 기준일 잔고수량 : 17주&#10;- 주당배정금 : 20,000원&#10;- 배정금액(세전) : 340,000원&#10;- 소득세 : 47,600원&#10;- 지방소득세 : 4,760원&#10;- 세후금액 : 287,640원"></textarea></div>
+    <button class="btn block" data-act="dvpParse">읽어 보기</button>`);
+  setTimeout(()=>$('#dvpBox')?.focus(), 60);
+}
+function openDivPastePreview(){
+  const dups = divpRows.filter(r=>divDupOf(r)).length;
+  const on = divpRows.filter(r=>r.use).length;
+  openModal(`
+    <div class="mhead"><h3>이렇게 담을까요?</h3><button class="x" data-act="close">✕</button></div>
+    <div class="tiny muted" style="margin:-6px 0 10px">
+      ${divpRows.length}건을 찾았어요. ${dups? `그중 <b>${dups}건</b>은 이미 적어 둔 것이라 꺼 뒀습니다.` : '틀린 곳은 바로 고쳐 주세요.'}
+    </div>
+    ${divpRows.length ? `<div style="max-height:46vh;overflow-y:auto;margin-bottom:10px">
+      ${divpRows.map((r,j)=>{
+        const dup = divDupOf(r);
+        return `<div class="prow drow ${r.use?'':'off'}">
+          <div class="p1">
+            <input type="checkbox" data-act="dvUse" data-j="${j}" ${r.use?'checked':''}>
+            <input class="pn dvn" data-j="${j}" value="${esc(r.name)}" placeholder="종목 이름">
+          </div>
+          <div class="p2">
+            <label>받은 날<input class="dvd" data-j="${j}" type="date" value="${esc(r.date)}"></label>
+            <label>${r.ccy==='USD'?'받은 금액 $':'받은 금액'}<input class="dva" data-j="${j}" inputmode="decimal" value="${isFinite(r.amount)?r.amount:''}"></label>
+          </div>
+          <div class="hint" style="margin-top:4px">
+            ${r.how? `<b>${esc(r.how)}</b> 으로 봤어요` : '금액을 못 찾았어요'}${r.memo? ' · '+esc(r.memo):''}${r.code? ` · 코드 ${esc(r.code)}`:''}${r.mine? ' · 내 종목':''}
+          </div>
+          ${r.gross1? '<div class="warn">⚠️ <b>세전 금액입니다.</b> 세금이 안 적혀 있어 그대로 넣었어요 — 실제 들어온 돈으로 고쳐 주세요</div>':''}
+          ${r.loose? '<div class="warn">⚠️ <b>이름표 없이 어림잡아 읽었어요.</b> 세전인지 세후인지 알 수 없으니 금액을 꼭 봐 주세요</div>':''}
+          ${!r.code? '<div class="warn">⚠️ 어느 종목인지 못 알아봤어요 — 이름만 적힌 채로 담깁니다 (종목별 합계에서 따로 잡힙니다)</div>'
+            : r.sure===false? '<div class="warn">⚠️ <b>닮은 이름</b>으로 찾았습니다 — 맞는지 봐 주세요</div>':''}
+          ${r.guessDate && !dup? `<div class="warn">⚠️ <b>문자에 입금일이 없어요.</b>
+            ${esc(String(r.date).replace(/-/g,'.'))} 로 넣어 뒀습니다 — 실제로 들어온 날로 고쳐 주세요
+            (월별 그래프가 그 달로 들어갑니다)</div>`:''}
+          ${dup? `<div class="dup"><span>이미 있어요 (${esc(String(dup.date).replace(/-/g,'.'))} · ${won(divKrw(dup))})</span></div>`:''}
+        </div>`;
+      }).join('')}
+    </div>` : `<div class="empty">배당 내역을 못 찾았어요.<br>종목명과 금액이 같이 있는 문자를 넣어 주세요.</div>`}
+    <button class="btn block" data-act="dvpSave">${on? `${on}건 담기` : '담을 것이 없어요'}</button>
+    <button class="btn ghost block mt" data-act="divPasteOpen">← 다시 붙여넣기</button>`);
+}
+function syncDivInputs(){
+  const at = el => divpRows[+el.dataset.j];
+  $$('.drow .dvn').forEach(el=>{ const r=at(el); if(r) r.name = el.value.trim(); });
+  $$('.drow .dvd').forEach(el=>{ const r=at(el); if(r) r.date = el.value; });
+  $$('.drow .dva').forEach(el=>{ const r=at(el); if(r){ const v=parseAmount(el.value); r.amount = isFinite(v)? v : NaN; } });
+}
 function openDivForm(divId, holdId){
   const d = (state.divs||[]).find(x=>x.id===divId) || null;
   const h = holdId ? (state.holdings||[]).find(x=>x.id===holdId) : null;
@@ -5236,6 +5475,45 @@ document.addEventListener('click', async ev=>{
 
   /* ---------- 💰 배당 ---------- */
   case 'divAdd': openDivForm('', id); break;
+  case 'divPasteOpen': openDivPasteForm(); break;
+  case 'divOcrPick': {
+    const inp = document.createElement('input');
+    inp.type = 'file'; inp.accept = 'image/*';
+    inp.onchange = () => { const f = inp.files?.[0]; if(f) ocrIntoBox(f, '#dvpBox', '#dvpMsg', txt=>{
+      const n = parseDivPaste(txt).rows.length;
+      return n ? `읽었어요 — <b>${n}건</b>을 찾았습니다. 아래 <b>읽어 보기</b> 를 누르세요.`
+               : '글자는 읽었는데 배당 내역을 못 찾았어요 — 아래 칸에서 직접 고쳐 주세요.';
+    }); };
+    inp.click();
+    break; }
+  case 'dvpParse': {
+    const txt = $('#dvpBox')?.value || '';
+    if(!txt.trim()){ toast('붙여넣은 내용이 없어요'); break; }
+    divpRows = parseDivPaste(txt).rows;
+    divpRows.forEach(r=>{ if(divDupOf(r)) r.use = false; });
+    openDivPastePreview();
+    break; }
+  case 'dvUse': {
+    syncDivInputs();
+    const r = divpRows[+b.dataset.j]; if(!r) break;
+    r.use = b.checked;
+    b.closest('.drow')?.classList.toggle('off', !r.use);
+    break; }
+  case 'dvpSave': {
+    syncDivInputs();
+    let added = 0, skipped = 0;
+    state.divs = state.divs || [];
+    divpRows.forEach(r=>{
+      if(!r.use) return;
+      if(!isFinite(r.amount) || r.amount <= 0 || !r.date){ skipped++; return; }
+      state.divs.push({ id:uid(), at:Date.now(), date:r.date, cat:r.cat||'', code:r.code||'',
+                        name:r.name || '배당', amount:r.amount, ccy:r.ccy||'KRW', memo:r.memo||'' });
+      added++;
+    });
+    if(!added && !skipped){ toast('담을 것이 없어요'); break; }
+    save(); closeModal(); ui.tab='flow'; render();
+    toast(added ? `배당 ${added}건 담았어요${skipped? ` · ${skipped}건 건너뜀`:''}` : '담을 것이 없었어요');
+    break; }
   case 'divEdit': openDivForm(id, ''); break;
   case 'divSave': {
     const amt = parseAmount($('#dvAmt')?.value);
