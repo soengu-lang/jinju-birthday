@@ -1388,12 +1388,18 @@ function loanFixPairs(){
    ⚠️ 가계부에 적힌 지난달 상환액은 건드리지 않습니다 — 그건 실제로 나간 돈의 기록입니다. */
 function loanCleanupList(){
   const out = [], seen = new Set();
+  /* 아직 이어 두지 않았어도 짝인 고정비·부채 줄은 같이 지워야 합니다.
+     '이어 주기'를 먼저 눌러야만 깨끗해진다면, 누르는 순서를 아는 사람만 제대로 지웁니다. */
+  const guessF = {}; loanFixPairs().forEach(x=>{ guessF[x.loan.id] = x.fixed; });
   (state.loans||[]).forEach(l=>{
-    const f = fixedOfLoan(l.id);
-    const r = state.assetRows.find(x=>x.id===l.assetRowId && x.owner==='부채');
+    const f = fixedOfLoan(l.id) || guessF[l.id] || null;
+    const tied = !!fixedOfLoan(l.id);
+    const r = state.assetRows.find(x=>x.id===l.assetRowId && x.owner==='부채')
+           || assetRowForLoan(l) || null;
     if(r) seen.add(r.id);
     out.push({ key:'L'+l.id, name:l.name, loan:l, fixed:f, row:r,
-      what:[`💳 대출 월 ${num(l.monthly)}원`, f? `🔁 고정비 ${esc(f.name)}`:'',
+      what:[`💳 대출 월 ${num(l.monthly)}원`,
+            f? `🔁 고정비 ${esc(f.name)} ${num(f.amount)}원${tied? '':' (짝으로 보임)'}`:'',
             r? `💎 부채 ${esc(r.name)} ${num(assetCarry(r.id, mk(nowMonthIdx())).v)}원`:''].filter(Boolean) });
   });
   ownerRows('부채').forEach(r=>{
