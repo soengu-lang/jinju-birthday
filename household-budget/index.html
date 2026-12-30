@@ -687,12 +687,19 @@ function parseStatement(raw){
   /* 표(엑셀·CSV) 머리글을 만나면 칸 역할을 기억해 둔다 */
   let cols = null;
   const cellsOf = line => {
-    const hasTab = /\t/.test(line);
-    let raw = line;
+    /* 카드사·은행 CSV 는 금액을 "5,600" 처럼 따옴표로 묶어 내려줍니다.
+       따옴표 안의 쉼표는 칸을 가르는 쉼표가 아니므로 잠깐 치워 둡니다. */
+    let masked = '', inQ = false;
+    for(const ch of line){
+      if(ch === '"'){ inQ = !inQ; continue; }
+      masked += (inQ && ch === ',') ? '\u0001' : ch;
+    }
+    const hasTab = /\t/.test(masked);
+    let raw = masked;
     for(let i=0;i<5;i++) raw = raw.replace(/(\d),(\d{3})(?!\d)/g,'$1$2');   /* 1,234,567 → 1234567 */
     raw = raw.replace(/\t/g,',');
     if(!hasTab && (raw.match(/,/g)||[]).length < 2) return null;
-    const cs = raw.split(',').map(c=>c.trim());
+    const cs = raw.split(',').map(c=>c.replace(/\u0001/g,',').trim());
     return cs.length >= 3 ? cs : null;
   };
   const readHeader = cs => {
@@ -733,7 +740,7 @@ function parseStatement(raw){
 
   /* 앱에서 복사한 목록: 금액이 나오면 한 건이 끝난 것으로 본다 */
   let cur = null, lastDate = '';
-  const start = () => ({ date:lastDate, memo:'', amount:NaN, type:'expense', skip:'' });
+  const start = () => ({ date:lastDate, memo:'', amount:NaN, type:'expense', skip:'', hasDate:false });
   const close = () => {
     if(cur && isFinite(cur.amount) && cur.amount>0){
       cur.memo = cleanMemo(cur.memo);
@@ -766,8 +773,19 @@ function parseStatement(raw){
     const a = grabAmount(tNoDate);
     if(!cur) cur = start();
     if(d){
-      if(isFinite(cur.amount)){ close(); cur = start(); }
-      cur.date = d; lastDate = d;
+      if(isFinite(cur.amount)){
+        /* 앱 화면을 복사하면 '가맹점 → 금액 → 날짜' 순으로 오기도 합니다.
+           앞 건이 제 날짜 없이 닫혔으면 이 날짜는 그 건의 것입니다. */
+        const back = !cur.hasDate;
+        close();
+        if(back){
+          if(out.length) out[out.length-1].date = d;
+          lastDate = d; cur = start(); cur.date = '';
+          return;
+        }
+        cur = start();
+      }
+      cur.date = d; cur.hasDate = true; lastDate = d;
     }
     const m = rest(t, d, a);
     if(a){
