@@ -3461,7 +3461,7 @@ function manualAddForm(cat){
         `<button class="${i===0?'on':''}" data-act="segOwner" data-v="${esc(o)}">${esc(o)}</button>`).join('')}</div></div>
     <button class="btn block mt" data-act="saveManual" data-c="${cat}">담기</button>`;
   const preset = cat==='real' ? ['우리집 아파트','전세보증금','토지','오피스텔']
-               : cat==='cash' ? ['예금','적금','CMA','파킹통장','비상금']
+               : cat==='cash' ? ['예수금','현금성자산','예금','적금','CMA','파킹통장','비상금']
                : ['연금저축','IRP','ISA','퇴직금','펀드'];
   return `
     <div class="f"><label>이름</label>
@@ -3479,6 +3479,14 @@ function manualAddForm(cat){
         ${cat==='real' ? `<input id="mLoan" inputmode="decimal" placeholder="순자산에서 뺍니다">`
                        : `<input id="mMemo" placeholder="은행·상품명 등">`}</div>
     </div>
+    ${cat==='cash' || cat==='etc' ? `
+    <div class="f"><label>어느 계좌 <span class="muted">선택</span></label>
+      <input id="mAcct" list="acctList" value="${esc(lastAcct)}" placeholder="예: 미래에셋 DC, 키움" autocomplete="off">
+      ${acctDatalist()}
+      ${acctTypeChips('mAT', acctTypeOfName(lastAcct))}
+      <div class="hint">계좌를 적어 두면 이 돈이 그 계좌에 묶입니다 —
+        <b>💵 돈 넣기</b>(불입·입금 기록)와 <b>🚦 계좌 운용</b>(DC 위험자산 70% 한도)이
+        이 현금까지 같이 셉니다.</div></div>`:''}
     <div class="f"><label>누구 명의</label>
       <div class="seg" id="mOwner">${ownerList().map((o,i)=>
         `<button class="${i===0?'on':''}" data-act="segOwner" data-v="${esc(o)}">${esc(o)}</button>`).join('')}</div></div>
@@ -5386,7 +5394,9 @@ document.addEventListener('click', async ev=>{
     }
     const cost = parseAmount($('#mCost')?.value);
     const loan = parseAmount($('#mLoan')?.value);
-    addHolding({ cat, code:'', sym:'', name,
+    const acct = ($('#mAcct')?.value||'').trim();
+    if(acct){ lastAcct = acct; setAcctType(acct, $('#mAT')?.textContent.trim() || '일반'); }
+    addHolding({ cat, code:'', sym:'', name, acct,
                  owner: segPick('mOwner', ownerList()[0]),
                  qty:1, avg: isFinite(cost)? cost : 0,
                  loan: isFinite(loan)? loan : 0,
