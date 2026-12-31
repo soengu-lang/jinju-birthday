@@ -3009,8 +3009,11 @@ function monthReview(mk){
   const sumT = f => trs.filter(f).reduce((a,t)=>a+(+t.amt||0), 0);
   const flow = sumT(t=>t.t==='in' && t.kind!=='분배금') - sumT(t=>t.t==='out');   /* 밖에서 들어오고 나간 돈 */
   const dist = sumT(t=>t.t==='in' && t.kind==='분배금');                          /* 계좌 안에 들어온 분배금 */
-  /* 사면 상품이 늘고 현금이 주는데, 늘어난 쪽만 '고친 만큼' 에 적힙니다 — 그만큼 되돌립니다 */
-  const shift = sumT(t=>t.t==='buy') - sumT(t=>t.t==='sell');
+  /* 사면 상품이 늘고 현금이 주는데, 늘어난 쪽만 '고친 만큼' 에 적힙니다 — 그만큼 되돌립니다.
+     계좌에 현금 자산이 없어 현금이 움직이지 않았다면 자리를 옮긴 게 아니니 그대로 둡니다. */
+  /* 예전 기록엔 이 표시가 없어서, 그 계좌에 지금 현금 자산이 있는지로 갈음합니다 */
+  const moved = t => t.cash === undefined ? !!cashOf(t.acct||'') : t.cash !== 0;
+  const shift = sumT(t=>t.t==='buy' && moved(t)) - sumT(t=>t.t==='sell' && moved(t));
   const edited = editedRaw - shift;
   const total = (startK && endK && startK !== endK) ? (state.snap[endK].net||0) - (state.snap[startK].net||0) : null;
   const market = total === null ? null : total - added - edited - removed - flow - dist;
@@ -5804,7 +5807,8 @@ document.addEventListener('click', async ev=>{
       cashHold.mpAt = Date.now();
     }
     logChange('edit', h, (calc(h).value||0) - before);
-    logTrade({ t:m, acct:h.acct||'', hold:h.id, name:h.name, qty:q, px, amt:Math.round(money), date });
+    logTrade({ t:m, acct:h.acct||'', hold:h.id, name:h.name, qty:q, px,
+               amt:Math.round(money), cash: cashHold ? 1 : 0, date });
     save(); closeModal(); render();
     toast(`${h.name} ${qtyS(q,h.cat)}${CAT(h.cat).unit} ${m==='buy'?'샀어요':'팔았어요'}` +
           (cashHold? ` · ${h.acct} 현금 ${won(cashAmt(cashHold))}` : ''));
